@@ -4,6 +4,7 @@
 'use strict';
 const { chromium } = require('playwright');
 const fs = require('fs');
+const { execFileSync, spawnSync } = require('child_process');
 
 const [port, infoPath, outDir] = process.argv.slice(2);
 const info = JSON.parse(fs.readFileSync(infoPath, 'utf8'));
@@ -62,6 +63,8 @@ async function canvasBlank(page) {
 /**
  * Lets a test silence the phone the way a lost Wi-Fi does: the connection stays open but nothing
  * arrives any more (window.__awcDrop = 'all'), or only the pictures stop ('binary').
+ * window.__awcInject(text) delivers a message as if the phone had sent it; window.__awcConfig is
+ * the phone's last decoder configuration message.
  */
 function silenceHook() {
   window.__awcDrop = '';
@@ -71,14 +74,45 @@ function silenceHook() {
       super.onmessage = (event) => {
         const drop = window.__awcDrop;
         if (drop === 'all' || (drop === 'binary' && typeof event.data !== 'string')) return;
+        if (typeof event.data === 'string' && event.data.includes('"config"')) window.__awcConfig = event.data;
         handler(event);
       };
+      window.__awcInject = (data) => handler({ data });
     }
 
     get onmessage() {
       return super.onmessage;
     }
   };
+}
+
+/** What ffprobe finds in a recorded video file; every frame is decoded (errors are reported on stderr). */
+function inspectVideo(file) {
+  const info = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries',
+    'stream=codec_name,width,height:format=format_name,duration', '-of', 'json', file], { encoding: 'utf8' }));
+  const stream = info.streams[0] || {};
+  const decoded = spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'frame=key_frame,pict_type',
+    '-of', 'csv=p=0', file], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const frames = decoded.stdout.split('\n').filter((line) => line.trim());
+  return {
+    format: info.format.format_name,
+    codec: stream.codec_name,
+    width: stream.width,
+    height: stream.height,
+    frames: frames.length,
+    duration: Number(info.format.duration),
+    firstKey: /^1,I/.test(frames[0] || ''),
+    decodeErrors: decoded.stderr.trim() || (decoded.status === 0 ? '' : 'exit ' + decoded.status),
+  };
+}
+
+/** Starts a recording, records for ms, and returns the saved file (the stop button saves it). */
+async function record(page, ms) {
+  await page.click('#btn-record');
+  await page.waitForSelector('#rec-status:not([hidden])');
+  await page.waitForTimeout(ms);
+  const [download] = await Promise.all([page.waitForEvent('download'), page.click('#btn-record')]);
+  return download;
 }
 
 (async () => {
@@ -288,6 +322,131 @@ function silenceHook() {
         `${Date.now() - since} ms: ${message}`);
       check('MJPEG: the last picture is removed', !(await page.getAttribute('#mjpeg', 'src')));
       check('no CSP violations or script errors (MJPEG signal)', problems.length === 0, problems.join(' | '));
+      await context.close();
+    }
+    // 8) Recording, only on this device (next to the snapshot button): the phone's H.264 stream is
+    //    saved as an MP4 file as it arrives (no re-encoding). Nothing is sent anywhere while recording.
+    {
+      const { context, page, problems } = await newPage(browser, { locale: 'zh-CN', acceptDownloads: true });
+      await loginWithCode(page, info.code);
+      check('recording test: live H.264 picture', (await waitForPicture(page)) === 'h264');
+      check('record button next to the snapshot button, in Chinese',
+        (await page.isVisible('#btn-record')) && (await page.getAttribute('#btn-record', 'title')).includes('录像') &&
+        (await page.evaluate(() => document.getElementById('btn-snapshot').nextElementSibling.id)) === 'btn-record');
+      const requests = [];
+      const onRequest = (r) => requests.push(new URL(r.url()).pathname);
+      await page.click('#btn-record');
+      page.on('request', onRequest);
+      await page.waitForSelector('#rec-status:not([hidden])');
+      check('recording: button shows "stop"', (await page.getAttribute('#btn-record', 'title')).includes('停止录像') &&
+        (await page.getAttribute('#btn-record', 'class')).includes('recording'));
+      check('recording: asks before the page is closed', await page.evaluate(() => {
+        const e = new Event('beforeunload', { cancelable: true });
+        window.dispatchEvent(e);
+        return e.defaultPrevented;
+      }));
+      await page.waitForTimeout(4000);
+      const status = await page.textContent('#rec-status');
+      check('recording: elapsed time and size shown', /录像中 0:0[3-5] · [0-9.]+ MB/.test(status) && !/ 0\.0 MB/.test(status), status);
+      await page.screenshot({ path: `${outDir}/viewer-recording.png` });
+      const [download] = await Promise.all([page.waitForEvent('download'), page.click('#btn-record')]);
+      page.off('request', onRequest);
+      const name = download.suggestedFilename();
+      check('stop saves the video on this device (from memory)', download.url().startsWith('blob:') && /^androidwebcam-.+\.mp4$/.test(name), name);
+      const video = inspectVideo(await download.path());
+      console.log('      recorded:', JSON.stringify(video));
+      check('recording: H.264 MP4 at the stream size', /mp4/.test(video.format) && video.codec === 'h264' && video.width === 1280 && video.height === 720);
+      check('recording: about as long as recorded, 30 fps', video.duration > 2.5 && video.duration < 5.5 && Math.abs(video.frames / video.duration - 30) < 3,
+        `${video.duration} s, ${video.frames} frames`);
+      check('recording: starts with a keyframe and decodes without errors', video.firstKey && !video.decodeErrors, video.decodeErrors);
+      check('recording: nothing sent anywhere while recording', requests.every((path) => path === '/api/status'), requests.join(' '));
+      check('after saving: recording ended, toast shown', (await page.isHidden('#rec-status')) && (await page.isVisible('#stats')) &&
+        !(await page.getAttribute('#btn-record', 'class')).includes('recording') &&
+        (await page.textContent('.toast')).includes('录像已保存'));
+      check('after saving: no question before closing the page', await page.evaluate(() => {
+        const e = new Event('beforeunload', { cancelable: true });
+        window.dispatchEvent(e);
+        return !e.defaultPrevented;
+      }));
+      check('no CSP violations or script errors (recording)', problems.length === 0, problems.join(' | '));
+      await context.close();
+    }
+
+    // 9) The picture changes its size while recording (the phone was turned): the video so far is
+    //    saved and the recording continues in a new file. When the phone is gone, the recording is
+    //    stopped and saved too.
+    {
+      const { context, page, problems } = await newPage(browser, { locale: 'zh-CN', acceptDownloads: true });
+      await context.addInitScript(silenceHook);
+      await loginWithCode(page, info.code);
+      check('recording files test: live H.264 picture', (await waitForPicture(page)) === 'h264');
+      await page.click('#btn-record');
+      await page.waitForTimeout(2500);
+      const [first] = await Promise.all([page.waitForEvent('download'), page.evaluate(() => {
+        const config = JSON.parse(window.__awcConfig);
+        config.width = 720;
+        config.height = 1280;
+        window.__awcInject(JSON.stringify(config));
+      })]);
+      const firstVideo = inspectVideo(await first.path());
+      check('size changed: the video so far is saved', firstVideo.codec === 'h264' && firstVideo.frames > 30 && !firstVideo.decodeErrors,
+        JSON.stringify(firstVideo));
+      check('size changed: recording continues (notice)', (await page.isVisible('#rec-status')) &&
+        (await page.textContent('.toast')).includes('接着录到新文件'));
+      await page.waitForTimeout(2500);
+      await page.route('**/api/status', (route) => route.abort());
+      const [second] = await Promise.all([
+        page.waitForEvent('download', { timeout: 20000 }),
+        page.evaluate(() => { window.__awcDrop = 'all'; }),
+      ]);
+      await page.waitForSelector('#login:not([hidden])', { timeout: 20000 });
+      const secondVideo = inspectVideo(await second.path());
+      check('phone gone: the recording is stopped and saved', secondVideo.codec === 'h264' && secondVideo.frames > 30 &&
+        secondVideo.firstKey && !secondVideo.decodeErrors && second.suggestedFilename() !== first.suggestedFilename(), JSON.stringify(secondVideo));
+      check('phone gone: told that the recording was saved', (await page.textContent('body')).includes('录像已停止并保存'));
+      check('no CSP violations or script errors (recording files)', problems.length === 0, problems.join(' | '));
+      await page.unroute('**/api/status');
+      await context.close();
+    }
+
+    // 10) Recording in compatibility mode (MJPEG): the browser records the picture.
+    {
+      const { context, page, problems } = await newPage(browser, { locale: 'en-US', acceptDownloads: true });
+      await context.addInitScript(() => { delete window.VideoDecoder; delete window.EncodedVideoChunk; });
+      await loginWithCode(page, info.code);
+      check('MJPEG recording test: picture', (await waitForPicture(page)) === 'mjpeg');
+      const supported = await page.evaluate(() => typeof MediaRecorder === 'function');
+      check('MJPEG: record button shown where the browser can record', (await page.isVisible('#btn-record')) === supported);
+      if (supported) {
+        const download = await record(page, 3000);
+        const name = download.suggestedFilename();
+        const video = inspectVideo(await download.path());
+        console.log('      recorded:', name, JSON.stringify(video));
+        check('MJPEG: recording saved as a video at the picture size', /^androidwebcam-.+\.(mp4|webm)$/.test(name) &&
+          video.width === 640 && video.height === 360 && video.frames >= 10, name);
+        check('MJPEG: recording decodes without errors', !video.decodeErrors, video.decodeErrors);
+      }
+      check('no CSP violations or script errors (MJPEG recording)', problems.length === 0, problems.join(' | '));
+      await context.close();
+    }
+
+    // 11) Phone-sized viewer: every toolbar button stays on screen, also while recording.
+    {
+      const { context, page, problems } = await newPage(browser, { locale: 'zh-CN', viewport: { width: 360, height: 740 }, acceptDownloads: true });
+      await loginWithCode(page, info.code);
+      await waitForPicture(page);
+      const buttonsOnScreen = () => page.evaluate(() => [...document.querySelectorAll('#toolbar button')]
+        .filter((b) => { const r = b.getBoundingClientRect(); return r.width === 0 || r.left < 0 || r.right > innerWidth; }).map((b) => b.id));
+      let off = await buttonsOnScreen();
+      check('phone screen: all toolbar buttons visible', off.length === 0, off.join(' '));
+      await page.click('#btn-record');
+      await page.waitForSelector('#rec-status:not([hidden])');
+      off = await buttonsOnScreen();
+      check('phone screen: all toolbar buttons visible while recording', off.length === 0, off.join(' '));
+      await page.waitForTimeout(2000); // a recording is saved once it has its first keyframe
+      await page.screenshot({ path: `${outDir}/viewer-recording-phone.png` });
+      await Promise.all([page.waitForEvent('download'), page.click('#btn-record')]);
+      check('no CSP violations or script errors (phone screen)', problems.length === 0, problems.join(' | '));
       await context.close();
     }
   } finally {

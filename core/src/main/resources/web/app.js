@@ -9,6 +9,17 @@
       secureNote: 'Encrypted with TLS 1.3 inside your local network. Nothing is uploaded anywhere.',
       live: 'LIVE',
       snapshot: 'Snapshot (saved only on this device)',
+      record: 'Record video (saved only on this device)',
+      recordStop: 'Stop recording and save the video',
+      recording: 'REC',
+      recordSaved: 'Video saved on this device (in the browser\'s downloads).',
+      recordEmpty: 'The recording was too short: nothing was saved.',
+      recordNoPicture: 'No picture yet: start recording once the picture is there.',
+      recordUnsupported: 'This browser cannot record video in compatibility mode. Use a current Chrome, Edge, Safari or Firefox.',
+      recordNextFile: 'Video saved; recording continues in a new file ({n}).',
+      recordNewSize: 'the picture changed its size, e.g. the phone was turned',
+      recordLarge: 'the file reached its maximum size',
+      recordEnded: 'Disconnected: the recording was stopped and saved on this device.',
       fullscreen: 'Fullscreen',
       logout: 'Disconnect',
       invalid: 'Wrong code. {n} attempt(s) left before a temporary lock.',
@@ -60,6 +71,17 @@
       secureNote: '仅在局域网内通过 TLS 1.3 加密传输，画面不会上传到任何地方。',
       live: '直播中',
       snapshot: '截图（只保存在本设备）',
+      record: '录像（只保存在本设备）',
+      recordStop: '停止录像并保存',
+      recording: '录像中',
+      recordSaved: '录像已保存到这台设备（浏览器的“下载”里）。',
+      recordEmpty: '录像太短，没有保存。',
+      recordNoPicture: '还没有画面，等画面出来后再开始录像。',
+      recordUnsupported: '此浏览器在兼容模式下不能录像，请使用新版 Chrome、Edge、Safari 或 Firefox。',
+      recordNextFile: '录像已保存，接着录到新文件里（{n}）。',
+      recordNewSize: '画面尺寸变了，例如手机转了方向',
+      recordLarge: '文件已达到大小上限',
+      recordEnded: '连接已断开，录像已停止并保存到这台设备。',
       fullscreen: '全屏',
       logout: '断开连接',
       invalid: '访问码错误，再错 {n} 次将被暂时锁定。',
@@ -125,6 +147,8 @@
   let bytes = 0;
   let wakeLock = null;
   let ctx = null;
+  let lastConfig = null; // the phone's latest decoder configuration (H.264), also used by recordings
+  let recording = null; // see "recording" below
 
   // Liveness. The phone answers every ping (H.264) or status request (MJPEG); without an answer for
   // SIGNAL_TIMEOUT_MS it is gone (Wi-Fi lost, streaming stopped, app ended): a phone that vanishes from
@@ -218,6 +242,7 @@
     applyI18n();
     $('login-form').addEventListener('submit', onLoginSubmit);
     $('btn-snapshot').addEventListener('click', snapshot);
+    $('btn-record').addEventListener('click', toggleRecording);
     $('btn-fullscreen').addEventListener('click', toggleFullscreen);
     $('btn-logout').addEventListener('click', logout);
     $('btn-ai').addEventListener('click', openAiPanel);
@@ -281,7 +306,9 @@
   }
 
   function stopStreaming() {
+    stopRecording(t('recordEnded'));
     stopped = true;
+    lastConfig = null;
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
     closeSocket();
     closeDecoder();
@@ -403,6 +430,7 @@
 
   function startWebCodecs() {
     mode = 'h264';
+    $('btn-record').hidden = false;
     $('mjpeg').hidden = true;
     $('canvas').hidden = false;
     ctx = $('canvas').getContext('2d', { alpha: false, desynchronized: true });
@@ -487,7 +515,10 @@
   function onText(text) {
     let message;
     try { message = JSON.parse(text); } catch (e) { return; }
-    if (message.type === 'config') configureDecoder(message);
+    if (message.type !== 'config') return;
+    lastConfig = message;
+    if (recording && recording.kind === 'h264') recordConfig(message);
+    configureDecoder(message);
   }
 
   function base64ToBytes(b64) {
@@ -535,11 +566,14 @@
 
   function onBinary(buffer) {
     bytes += buffer.byteLength;
-    if (!decoder || decoder.state !== 'configured' || buffer.byteLength < 11) return;
+    if (buffer.byteLength < 11) return;
     const view = new DataView(buffer);
     if (view.getUint8(0) !== 1) return;
     const key = (view.getUint8(1) & 1) === 1;
     const timestamp = view.getUint32(2) * 4294967296 + view.getUint32(6);
+    // Recorded as received, whether or not this device manages to decode every frame.
+    if (recording && recording.kind === 'h264') recordFrame(buffer, key, timestamp);
+    if (!decoder || decoder.state !== 'configured') return;
     if (waitingKey && !key) return;
     if (!key && decoder.decodeQueueSize > 8) {
       // Decoder is falling behind: skip to the next keyframe to keep latency low.
@@ -586,6 +620,7 @@
 
   function fallbackToMjpeg() {
     if (mode === 'mjpeg') return;
+    stopRecording(t('recordSaved')); // a recording of the H.264 stream ends here
     mode = 'mjpeg';
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
     closeSocket();
@@ -595,6 +630,7 @@
 
   function startMjpeg(announce) {
     mode = 'mjpeg';
+    $('btn-record').hidden = !canvasRecordingType();
     $('canvas').hidden = true;
     const img = $('mjpeg');
     img.hidden = false;
@@ -630,6 +666,7 @@
     }
     frames = 0;
     bytes = 0;
+    updateRecordUi();
   }
 
   function snapshot() {
@@ -644,6 +681,302 @@
     canvas.toBlob((blob) => {
       if (blob) saveBlob(blob, 'androidwebcam-' + new Date().toISOString().replace(/[:.]/g, '-') + '.png');
     }, 'image/png');
+  }
+
+  // ------------------------------------------------------------- recording (only on this device)
+  //
+  // H.264: the phone's own stream is written into an MP4 file as it arrives. No re-encoding: the
+  // same picture as the live view, little work for this device. Compatibility mode (MJPEG): the
+  // browser records the picture (MediaRecorder). The video stays in this page's memory until it is
+  // saved, only on this device: the phone itself never records, and AI access stays single pictures.
+  // A recording continues in a new file when the picture changes its size (the phone was turned) or
+  // a file gets too large.
+
+  const MP4_TIMESCALE = 90000; // ticks per second
+  const RECORD_FILE_BYTES = 1024 * 1024 * 1024;
+  const RECORD_FILE_TICKS = 3 * 3600 * MP4_TIMESCALE;
+  const RECORD_BLOB_BYTES = 8 * 1024 * 1024; // frames are gathered in blobs, which browsers may keep on disk
+  const RECORD_TYPES = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+
+  function toggleRecording() {
+    if (recording) { stopRecording(t('recordSaved')); return; }
+    if (stopped) return;
+    if (mode === 'h264') {
+      if (!lastConfig || !lastPicture) { toast(t('recordNoPicture')); return; }
+      recording = { kind: 'h264', startedAt: Date.now(), file: newMp4(lastConfig) };
+      send({ type: 'keyframe' }); // a file starts with a keyframe: ask for one right away
+    } else if (mode === 'mjpeg') {
+      if (!$('mjpeg').naturalWidth) { toast(t('recordNoPicture')); return; }
+      const file = startCanvasRecording();
+      if (!file) { toast(t('recordUnsupported')); return; }
+      recording = { kind: 'canvas', startedAt: Date.now(), file };
+    } else {
+      return;
+    }
+    window.addEventListener('beforeunload', warnBeforeLeaving);
+    updateRecordUi();
+  }
+
+  /** Ends the recording and saves it (message: shown once it is saved). */
+  function stopRecording(message) {
+    const current = recording;
+    if (!current) return;
+    recording = null;
+    window.removeEventListener('beforeunload', warnBeforeLeaving);
+    updateRecordUi();
+    saveRecordingFile(current.kind, current.file, message);
+  }
+
+  /** Saves the current file and continues the recording in the next one. */
+  function nextRecordingFile(next, why) {
+    saveRecordingFile(recording.kind, recording.file, t('recordNextFile', why));
+    recording.file = next;
+  }
+
+  function saveRecordingFile(kind, file, message) {
+    const name = 'androidwebcam-' + new Date(file.startedAt).toISOString().replace(/[:.]/g, '-');
+    const done = (blob, extension) => {
+      if (!blob) { toast(t('recordEmpty')); return; }
+      saveBlob(blob, name + '.' + extension);
+      toast(message);
+    };
+    if (kind === 'h264') done(file.samples ? mp4Blob(file) : null, 'mp4');
+    else finishCanvasRecording(file, done);
+  }
+
+  /** The recording exists only in this page until it is saved: ask before leaving. */
+  function warnBeforeLeaving(event) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+
+  function updateRecordUi() {
+    const button = $('btn-record');
+    const on = !!recording;
+    button.classList.toggle('recording', on);
+    $('toolbar').classList.toggle('recording', on);
+    button.title = t(on ? 'recordStop' : 'record');
+    button.setAttribute('aria-label', button.title);
+    $('rec-status').hidden = !on;
+    $('stats').hidden = on;
+    if (!on) return;
+    const s = Math.floor((Date.now() - recording.startedAt) / 1000);
+    const two = (n) => String(n).padStart(2, '0');
+    const time = s >= 3600 ? Math.floor(s / 3600) + ':' + two(Math.floor(s / 60) % 60) : String(Math.floor(s / 60));
+    $('rec-status').textContent = '● ' + t('recording') + ' ' + time + ':' + two(s % 60) + ' · ' +
+      (recording.file.bytes / 1e6).toFixed(1) + ' MB';
+  }
+
+  // H.264 → MP4
+
+  function newMp4(config) {
+    return {
+      config,
+      description: base64ToBytes(config.description),
+      startedAt: Date.now(),
+      samples: 0,
+      sizes: [],
+      times: [], // start of each frame in MP4_TIMESCALE ticks
+      keys: [], // numbers (from 1) of the keyframes
+      parts: [],
+      partBytes: 0,
+      blobs: [],
+      bytes: 0,
+      origin: 0, // phone timestamp (µs) of tick 0
+      frameTicks: MP4_TIMESCALE / 30,
+      waitingKey: true,
+    };
+  }
+
+  /** A decoder configuration from the phone while recording. */
+  function recordConfig(config) {
+    const file = recording.file;
+    const old = file.config;
+    if (old.codec === config.codec && old.width === config.width && old.height === config.height && old.description === config.description) {
+      file.waitingKey = true; // the same stream again (e.g. after reconnecting): continue at its keyframe
+      return;
+    }
+    if (!file.samples) { recording.file = newMp4(config); return; }
+    nextRecordingFile(newMp4(config), t('recordNewSize'));
+  }
+
+  function recordFrame(buffer, key, timestamp) {
+    let file = recording.file;
+    if (file.waitingKey && !key) return;
+    if (key && file.samples && (file.bytes >= RECORD_FILE_BYTES || file.times[file.samples - 1] >= RECORD_FILE_TICKS)) {
+      nextRecordingFile(newMp4(file.config), t('recordLarge'));
+      file = recording.file;
+    }
+    file.waitingKey = false;
+    let ticks = 0;
+    if (!file.samples) {
+      file.origin = timestamp;
+    } else {
+      const last = file.times[file.samples - 1];
+      ticks = Math.round((timestamp - file.origin) * MP4_TIMESCALE / 1e6);
+      if (ticks <= last || ticks - last > 10 * MP4_TIMESCALE) {
+        // The phone's clock jumped (e.g. its encoder restarted): continue one frame later.
+        ticks = last + file.frameTicks;
+        file.origin = timestamp - ticks * 1e6 / MP4_TIMESCALE;
+      } else if (ticks - last <= MP4_TIMESCALE / 2) {
+        file.frameTicks = ticks - last;
+      }
+    }
+    const data = new Uint8Array(buffer, 10);
+    file.samples++;
+    file.sizes.push(data.byteLength);
+    file.times.push(ticks);
+    if (key) file.keys.push(file.samples);
+    file.bytes += data.byteLength;
+    file.parts.push(data);
+    file.partBytes += data.byteLength;
+    if (file.partBytes >= RECORD_BLOB_BYTES) flushParts(file);
+  }
+
+  function flushParts(file) {
+    if (file.parts.length) file.blobs.push(new Blob(file.parts));
+    file.parts = [];
+    file.partBytes = 0;
+  }
+
+  function u32s(values) {
+    const out = new Uint8Array(4 * values.length);
+    const view = new DataView(out.buffer);
+    for (let i = 0; i < values.length; i++) view.setUint32(4 * i, values[i]);
+    return out;
+  }
+
+  const u16 = (n) => [(n >>> 8) & 255, n & 255];
+  const ascii = (text) => Array.from(text, (c) => c.charCodeAt(0));
+  const zeros = (n) => new Uint8Array(n);
+
+  /** An ISO base media file format box (ISO/IEC 14496-12): size, type, contents. */
+  function box(type, ...parts) {
+    const size = parts.reduce((n, part) => n + part.length, 8);
+    const out = new Uint8Array(size);
+    out.set(u32s([size]));
+    out.set(ascii(type), 4);
+    let offset = 8;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.length;
+    }
+    return out;
+  }
+
+  const fullBox = (type, flags, ...parts) => box(type, u32s([flags]), ...parts); // version 0
+
+  /** The MP4 file: ftyp and moov (all tables) first, so players can start right away, then the frames. */
+  function mp4Blob(file) {
+    flushParts(file);
+    const ftyp = box('ftyp', ascii('isom'), u32s([512]), ascii('isomiso2avc1mp41'));
+    const dataStart = ftyp.length + movieBox(file, 0).length + 8;
+    const mdatHeader = new Uint8Array(8);
+    mdatHeader.set(u32s([8 + file.bytes]));
+    mdatHeader.set(ascii('mdat'), 4);
+    return new Blob([ftyp, movieBox(file, dataStart), mdatHeader].concat(file.blobs), { type: 'video/mp4' });
+  }
+
+  /** moov: one H.264 track whose frames are one chunk at dataStart. Rotation is already applied by the phone. */
+  function movieBox(file, dataStart) {
+    const n = file.samples;
+    const runs = []; // [frame count, duration in ticks]
+    let ticks = 0;
+    for (let i = 0; i < n; i++) {
+      const duration = i + 1 < n ? file.times[i + 1] - file.times[i] : file.frameTicks;
+      ticks += duration;
+      const last = runs[runs.length - 1];
+      if (last && last[1] === duration) last[0]++;
+      else runs.push([1, duration]);
+    }
+    const ms = Math.round(ticks * 1000 / MP4_TIMESCALE);
+    const created = Math.floor(file.startedAt / 1000) + 2082844800; // seconds since 1904
+    const matrix = u32s([0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000]); // identity: never mirrored
+    const width = file.config.width;
+    const height = file.config.height;
+    const avc1 = box('avc1', zeros(6), u16(1), zeros(16), u16(width), u16(height), u32s([0x480000, 0x480000, 0]), u16(1),
+      zeros(32), u16(0x18), u16(0xffff), box('avcC', file.description));
+    const stbl = box('stbl',
+      fullBox('stsd', 0, u32s([1]), avc1),
+      fullBox('stts', 0, u32s([runs.length].concat(runs.flat()))),
+      fullBox('stss', 0, u32s([file.keys.length].concat(file.keys))),
+      fullBox('stsc', 0, u32s([1, 1, n, 1])),
+      fullBox('stsz', 0, u32s([0, n].concat(file.sizes))),
+      fullBox('stco', 0, u32s([1, dataStart])));
+    return box('moov',
+      fullBox('mvhd', 0, u32s([created, created, 1000, ms, 0x10000]), u16(0x100), zeros(10), matrix, zeros(24), u32s([2])),
+      box('trak',
+        fullBox('tkhd', 3, u32s([created, created, 1, 0, ms]), zeros(16), matrix, u32s([width * 0x10000, height * 0x10000])),
+        box('mdia',
+          fullBox('mdhd', 0, u32s([created, created, MP4_TIMESCALE, ticks]), u16(0x55c4), u16(0)), // language "und"
+          fullBox('hdlr', 0, u32s([0]), ascii('vide'), zeros(12), ascii('VideoHandler'), [0]),
+          box('minf',
+            fullBox('vmhd', 1, zeros(8)),
+            box('dinf', fullBox('dref', 0, u32s([1]), fullBox('url ', 1))),
+            stbl))));
+  }
+
+  // Compatibility mode (MJPEG) → MediaRecorder
+
+  function canvasRecordingType() {
+    if (typeof window.MediaRecorder !== 'function' || typeof MediaRecorder.isTypeSupported !== 'function' ||
+      typeof HTMLCanvasElement.prototype.captureStream !== 'function') return '';
+    return RECORD_TYPES.find((type) => MediaRecorder.isTypeSupported(type)) || '';
+  }
+
+  /** Draws the MJPEG picture into a canvas that the browser records. */
+  function startCanvasRecording() {
+    const type = canvasRecordingType();
+    const img = $('mjpeg');
+    if (!type || !img.naturalWidth) return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const c2d = canvas.getContext('2d', { alpha: false });
+    const draw = () => {
+      const w = img.naturalWidth;
+      const h = img.naturalHeight;
+      if (!w || !h || !img.getAttribute('src')) return;
+      // Scaled to fit if the phone was turned; never flipped.
+      const scale = Math.min(canvas.width / w, canvas.height / h);
+      c2d.fillStyle = '#000';
+      c2d.fillRect(0, 0, canvas.width, canvas.height);
+      c2d.drawImage(img, (canvas.width - w * scale) / 2, (canvas.height - h * scale) / 2, w * scale, h * scale);
+    };
+    draw();
+    const stream = canvas.captureStream(30);
+    let recorder;
+    try {
+      recorder = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 4000000 });
+      recorder.start(1000);
+    } catch (e) {
+      stream.getTracks().forEach((track) => track.stop());
+      return null;
+    }
+    const file = { startedAt: Date.now(), recorder, stream, type, chunks: [], bytes: 0, timer: setInterval(draw, 1000 / 30) };
+    recorder.ondataavailable = (event) => {
+      if (!event.data || !event.data.size) return;
+      file.chunks.push(event.data);
+      file.bytes += event.data.size;
+      if (recording && recording.file === file && file.bytes >= RECORD_FILE_BYTES) {
+        const next = startCanvasRecording();
+        if (next) nextRecordingFile(next, t('recordLarge'));
+        else stopRecording(t('recordSaved'));
+      }
+    };
+    return file;
+  }
+
+  function finishCanvasRecording(file, done) {
+    clearInterval(file.timer);
+    const finish = () => {
+      file.stream.getTracks().forEach((track) => track.stop());
+      const blob = file.chunks.length ? new Blob(file.chunks, { type: file.type.split(';')[0] }) : null;
+      done(blob, file.type.startsWith('video/mp4') ? 'mp4' : 'webm');
+    };
+    if (file.recorder.state === 'inactive') { finish(); return; }
+    file.recorder.addEventListener('stop', finish, { once: true }); // after the last data
+    try { file.recorder.stop(); } catch (e) { finish(); }
   }
 
   // ------------------------------------------------------------- AI agent access
