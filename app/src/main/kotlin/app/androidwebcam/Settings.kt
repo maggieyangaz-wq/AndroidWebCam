@@ -25,6 +25,12 @@ data class StreamSettings(
      */
     val keepAwake: Boolean = true,
     /**
+     * Sound from the phone's microphone for live viewers in the network (played and recorded in
+     * their browser). Captured only while someone watches the live video; never sent to AI agents
+     * or the cloud relay, never stored on the phone.
+     */
+    val audio: Boolean = true,
+    /**
      * Cloud AI access (off by default): while streaming, one outgoing connection to the user's own
      * relay, through which cloud agents take single, end-to-end encrypted pictures.
      */
@@ -60,6 +66,7 @@ class SettingsStore(context: Context) {
             orientation = prefs.getInt("orientation", defaults.orientation).takeIf { it in StreamSettings.ORIENTATION_CHOICES } ?: defaults.orientation,
             port = prefs.getInt("port", defaults.port).takeIf { StreamSettings.isValidPort(it) } ?: defaults.port,
             keepAwake = prefs.getBoolean("keep_awake", defaults.keepAwake),
+            audio = prefs.getBoolean("audio", defaults.audio),
             cloudEnabled = prefs.getBoolean("cloud_enabled", defaults.cloudEnabled),
             cloudRelay = prefs.getString("cloud_relay", defaults.cloudRelay).orEmpty(),
             cloudWifiOnly = prefs.getBoolean("cloud_wifi_only", defaults.cloudWifiOnly),
@@ -74,6 +81,7 @@ class SettingsStore(context: Context) {
             putInt("orientation", settings.orientation)
             putInt("port", settings.port)
             putBoolean("keep_awake", settings.keepAwake)
+            putBoolean("audio", settings.audio)
             putBoolean("cloud_enabled", settings.cloudEnabled)
             putString("cloud_relay", settings.cloudRelay)
             putBoolean("cloud_wifi_only", settings.cloudWifiOnly)

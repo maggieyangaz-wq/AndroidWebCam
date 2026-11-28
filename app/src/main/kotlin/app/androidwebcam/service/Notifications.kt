@@ -36,7 +36,7 @@ class Notifications(private val context: Context) {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    fun streaming(viewers: Int, url: String?, cloud: Boolean = false): Notification {
+    fun streaming(viewers: Int, url: String?, cloud: Boolean = false, microphone: Boolean = false): Notification {
         val stop = PendingIntent.getService(
             context, 1,
             Intent(context, StreamingService::class.java).setAction(StreamingService.ACTION_STOP),
@@ -44,8 +44,9 @@ class Notifications(private val context: Context) {
         )
         val where = url ?: "—"
         val local = if (viewers > 0) context.getString(R.string.notif_text_viewers, viewers, where) else context.getString(R.string.notif_text_no_viewers, where)
-        // Always visible while the phone is connected to the cloud relay.
-        val text = if (cloud) local + " · " + context.getString(R.string.notif_cloud_on) else local
+        // Always visible while the microphone is in use and while the phone is connected to the cloud relay.
+        val withMic = if (microphone) local + " · " + context.getString(R.string.notif_microphone_on) else local
+        val text = if (cloud) withMic + " · " + context.getString(R.string.notif_cloud_on) else withMic
         val publicVersion = NotificationCompat.Builder(context, CHANNEL_STREAM)
             .setSmallIcon(R.drawable.ic_stat_stream)
             .setContentTitle(context.getString(R.string.notif_public))

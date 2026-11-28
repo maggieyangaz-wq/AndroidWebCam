@@ -11,6 +11,7 @@ import android.os.Looper
 import android.view.Surface
 import app.androidwebcam.core.Logger
 import app.androidwebcam.core.Orientation
+import app.androidwebcam.encoder.MediaClock
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -23,7 +24,7 @@ import java.util.concurrent.TimeUnit
  * by the camera framework, so sampled content is upright for the phone's natural
  * (portrait) orientation; [streamRotation] adds the physical device rotation.
  */
-class GlRenderer(private val logger: Logger) {
+class GlRenderer(private val logger: Logger, private val clock: MediaClock) {
     private class Target(val surface: Surface, val egl: EGLSurface, val width: Int, val height: Int)
 
     private val thread = HandlerThread("awc-gl").apply { start() }
@@ -131,6 +132,7 @@ class GlRenderer(private val logger: Logger) {
             st.updateTexImage()
             st.getTransformMatrix(texMatrix)
             val timestamp = st.timestamp
+            clock.onFrame(timestamp)
             val rotation = streamRotation
 
             encoderTarget?.let { t ->

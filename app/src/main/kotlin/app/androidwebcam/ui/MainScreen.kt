@@ -67,6 +67,7 @@ import app.androidwebcam.StreamSettings
 import app.androidwebcam.camera.BackCamera
 import app.androidwebcam.camera.CameraKind
 import app.androidwebcam.net.LanNetworkMonitor
+import app.androidwebcam.service.AudioState
 import app.androidwebcam.service.ErrorKind
 import app.androidwebcam.service.Phase
 import app.androidwebcam.service.StreamController
@@ -337,6 +338,7 @@ private fun ViewersCard(state: StreamState) {
         for (viewer in state.viewers) {
             Text(stringResource(R.string.viewer_line, viewer.address, viewer.client, viewer.mode), fontFamily = FontFamily.Monospace, fontSize = 13.sp)
         }
+        AudioStatusLine(state.audio)
         state.lastSnapshot?.let { last ->
             // Single pictures (e.g. taken by an AI tool) are listed too: nothing is taken unnoticed.
             val time = java.text.DateFormat.getTimeInstance(java.text.DateFormat.MEDIUM).format(java.util.Date(last.atEpochMs))
@@ -368,6 +370,19 @@ private fun ViewersCard(state: StreamState) {
             for (alert in state.alerts) Text("• $alert", style = MaterialTheme.typography.bodySmall)
         }
     }
+}
+
+/** Whether the microphone is in use: always visible while streaming. */
+@Composable
+private fun AudioStatusLine(audio: AudioState) {
+    val (text, color) = when (audio) {
+        AudioState.OFF -> stringResource(R.string.audio_status_off) to MaterialTheme.colorScheme.outline
+        AudioState.NO_PERMISSION -> stringResource(R.string.audio_status_no_permission) to MaterialTheme.colorScheme.error
+        AudioState.STANDBY -> stringResource(R.string.audio_status_standby) to MaterialTheme.colorScheme.outline
+        AudioState.LIVE -> stringResource(R.string.audio_status_live) to MaterialTheme.colorScheme.primary
+        AudioState.UNAVAILABLE -> stringResource(R.string.audio_status_unavailable) to MaterialTheme.colorScheme.error
+    }
+    Text(text, style = MaterialTheme.typography.bodySmall, color = color)
 }
 
 /** Settings and hints that keep streaming alive on systems that end background apps (OnePlus etc.). */
@@ -469,6 +484,16 @@ private fun SettingsCard(settings: StreamSettings, cameras: List<BackCamera>, en
                 FilterChip(selected = settings.fps == fps, enabled = enabled, onClick = { onChange(settings.copy(fps = fps)) }, label = { Text("$fps fps") })
             }
         }
+
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text(
+                stringResource(R.string.audio_label),
+                modifier = Modifier.weight(1f),
+                color = if (enabled) Color.Unspecified else MaterialTheme.colorScheme.outline,
+            )
+            Switch(checked = settings.audio, enabled = enabled, onCheckedChange = { onChange(settings.copy(audio = it)) })
+        }
+        Text(stringResource(R.string.audio_desc), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
 
         Text(stringResource(R.string.label_orientation), style = MaterialTheme.typography.labelLarge)
         for (value in StreamSettings.ORIENTATION_CHOICES) {

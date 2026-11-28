@@ -10,6 +10,9 @@ import app.androidwebcam.core.http.HttpParser
 import app.androidwebcam.core.http.HttpRequest
 import app.androidwebcam.core.http.HttpResponse
 import app.androidwebcam.core.http.WebSocket
+import app.androidwebcam.core.stream.AudioConfig
+import app.androidwebcam.core.stream.AudioFrame
+import app.androidwebcam.core.stream.AudioOff
 import app.androidwebcam.core.stream.EncodedFrame
 import app.androidwebcam.core.stream.StreamHub
 import app.androidwebcam.core.stream.VideoConfig
@@ -445,6 +448,9 @@ class WebCamServer(
                         when (item) {
                             is VideoConfig -> WebSocket.writeFrame(out, WebSocket.OP_TEXT, configMessage(item).toByteArray(Charsets.UTF_8))
                             is EncodedFrame -> WebSocket.writeFrame(out, WebSocket.OP_BINARY, item.data, frameHeader(item))
+                            is AudioConfig -> WebSocket.writeFrame(out, WebSocket.OP_TEXT, audioConfigMessage(item).toByteArray(Charsets.UTF_8))
+                            is AudioFrame -> WebSocket.writeFrame(out, WebSocket.OP_BINARY, item.data, audioHeader(item))
+                            AudioOff -> WebSocket.writeFrame(out, WebSocket.OP_TEXT, AUDIO_OFF)
                         }
                         out.flush()
                     }
@@ -614,12 +620,24 @@ class WebCamServer(
         "description" to Json.quote(Base64.getEncoder().encodeToString(cfg.description)),
     )
 
+    private fun audioConfigMessage(cfg: AudioConfig): String = Json.obj(
+        "type" to Json.quote("audio-config"),
+        "codec" to Json.quote(cfg.codec),
+        "sampleRate" to cfg.sampleRate.toString(),
+        "channels" to cfg.channels.toString(),
+        "description" to Json.quote(Base64.getEncoder().encodeToString(cfg.description)),
+    )
+
     /** 10-byte frame header: type(1)=1, flags(1) bit0=key, timestamp µs as uint32 hi + uint32 lo. */
-    private fun frameHeader(frame: EncodedFrame): ByteArray {
-        val ts = frame.timestampUs
+    private fun frameHeader(frame: EncodedFrame): ByteArray = header(1, if (frame.isKey) 1 else 0, frame.timestampUs)
+
+    /** The same header for sound: type(1)=2 (one raw AAC frame), flags 0, timestamp µs (same clock as the picture). */
+    private fun audioHeader(frame: AudioFrame): ByteArray = header(2, 0, frame.timestampUs)
+
+    private fun header(type: Int, flags: Int, ts: Long): ByteArray {
         val h = ByteArray(10)
-        h[0] = 1
-        h[1] = if (frame.isKey) 1 else 0
+        h[0] = type.toByte()
+        h[1] = flags.toByte()
         for (i in 0 until 8) h[2 + i] = (ts ushr (56 - 8 * i)).toByte()
         return h
     }
@@ -664,6 +682,7 @@ class WebCamServer(
         private const val BOUNDARY = "awcframe"
         private val CRLF = byteArrayOf('\r'.code.toByte(), '\n'.code.toByte())
         private val PONG = "{\"type\":\"pong\"}".toByteArray(Charsets.UTF_8)
+        private val AUDIO_OFF = "{\"type\":\"audio-off\"}".toByteArray(Charsets.UTF_8)
         const val HANDSHAKE_TIMEOUT_MS = 10_000
         const val REQUEST_TIMEOUT_MS = 10_000
         const val KEEP_ALIVE_TIMEOUT_MS = 15_000

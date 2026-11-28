@@ -1,5 +1,8 @@
 package app.androidwebcam.core
 
+import app.androidwebcam.core.stream.AudioConfig
+import app.androidwebcam.core.stream.AudioFrame
+import app.androidwebcam.core.stream.AudioOff
 import app.androidwebcam.core.stream.Avc
 import app.androidwebcam.core.stream.EncodedFrame
 import app.androidwebcam.core.stream.StreamHub
@@ -86,6 +89,53 @@ class StreamAndOrientationTest {
 
         sub.close()
         assertEquals(listOf(true, false), demand)
+    }
+
+    @Test
+    fun hubDeliversSoundOnlyToLiveViewersAndKeepsItsConfiguration() {
+        val hub = StreamHub(object : StreamHub.Listener {}, queueCapacity = 4)
+        val video = VideoConfig("avc1.64001f", 1280, 720, ByteArray(4), generation = 1)
+        val audio = AudioConfig("mp4a.40.2", 48000, 1, byteArrayOf(0x11, 0x88.toByte()), generation = 7)
+        hub.publishAudio(AudioFrame(ByteArray(1), 1, generation = 7))
+        hub.publishConfig(video)
+        hub.publishAudioConfig(audio)
+
+        // A new viewer gets both configurations first.
+        val sub = hub.subscribeVideo()
+        assertTrue(sub.next(10) is VideoConfig)
+        assertTrue(sub.next(10) === audio)
+
+        // Sound flows before the first keyframe (the picture waits for it); old generations are ignored.
+        hub.publishAudio(AudioFrame(ByteArray(1), 5, generation = 7))
+        hub.publishAudio(AudioFrame(ByteArray(1), 6, generation = 6))
+        assertEquals(5L, (sub.next(10) as AudioFrame).timestampUs)
+        assertNull(sub.next(10))
+
+        // A slow viewer loses the backlog but keeps the newest configurations.
+        hub.publishConfig(VideoConfig("avc1.64001f", 720, 1280, ByteArray(4), generation = 2))
+        hub.publishAudioConfig(audio)
+        repeat(6) { hub.publishAudio(AudioFrame(ByteArray(1), 10L + it, generation = 7)) }
+        assertTrue(sub.droppedBursts >= 1)
+        val after = generateSequence { sub.next(10) }.toList()
+        assertEquals(2, (after.first { it is VideoConfig } as VideoConfig).generation)
+        assertTrue(after.any { it === audio })
+
+        // The sound stops: viewers are told once.
+        hub.publishAudioConfig(null)
+        hub.publishAudioConfig(null)
+        assertTrue(sub.next(10) === AudioOff)
+        assertNull(sub.next(10))
+        hub.publishAudio(AudioFrame(ByteArray(1), 30, generation = 7))
+        assertNull(sub.next(10))
+        assertNull(hub.audioConfig)
+
+        // MJPEG viewers (and so single pictures for AI agents) never carry sound.
+        val mjpeg = hub.subscribeMjpeg()
+        hub.publishAudioConfig(audio)
+        hub.publishAudio(AudioFrame(byteArrayOf(9), 40, generation = 7))
+        assertNull(mjpeg.next(10))
+        mjpeg.close()
+        sub.close()
     }
 
     @Test

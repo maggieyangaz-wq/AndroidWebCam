@@ -45,7 +45,9 @@ Test-only, tool and documentation changes do not create drafts (see the `paths` 
 - No tests in GitHub Actions, no Actions caches or artifacts (APKs go only to Releases).
 - No personal information (user names, GitHub account) in code, package names or the APK.
 - Rear camera only, picture never mirrored; LAN only (mobile data, VPN and loopback refused);
-  no microphone, analytics or ads. No outbound connections, with one opt-in exception: with
+  no analytics or ads. Microphone only for live sound to H.264 viewers in the LAN (setting "Sound",
+  used only while someone watches the live video); AI agents, single pictures and the cloud relay
+  never get sound, and the phone stores nothing. No outbound connections, with one opt-in exception: with
   "cloud AI access" turned on, while streaming, one TLS connection to the user's own relay
   (`relay/worker.js`); the phone authenticates with its Keystore key and pictures are end-to-end
   encrypted per cloud agent, so the relay never sees them. Live video never leaves the LAN.

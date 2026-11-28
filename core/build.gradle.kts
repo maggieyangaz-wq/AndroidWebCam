@@ -30,7 +30,7 @@ tasks.withType<Test>().configureEach {
 }
 
 // Local viewer test server (no phone needed): streams an H.264 Annex B file and JPEG frames.
-// Usage: ./gradlew :core:devServer --args="<port> <file.h264> <jpegDir> <infoJsonOut>"
+// Usage: ./gradlew :core:devServer --args="<port> <file.h264> <jpegDir> <infoJsonOut> [file.aac]"
 tasks.register<JavaExec>("devServer") {
     group = "verification"
     description = "Runs the viewer against synthetic media on 127.0.0.1 for browser testing."

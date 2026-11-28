@@ -210,6 +210,10 @@ class MainActivity : ComponentActivity() {
         StreamController.clearError()
         val missing = buildList {
             if (!hasCameraPermission()) add(Manifest.permission.CAMERA)
+            // Sound for live viewers: without the microphone the picture is streamed on its own.
+            if (settingsStore.load().audio && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
             if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }

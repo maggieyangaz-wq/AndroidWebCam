@@ -2,6 +2,8 @@ package app.androidwebcam.core
 
 import app.androidwebcam.core.auth.AccessControl
 import app.androidwebcam.core.server.WebCamServer
+import app.androidwebcam.core.stream.AudioConfig
+import app.androidwebcam.core.stream.AudioFrame
 import app.androidwebcam.core.stream.Avc
 import app.androidwebcam.core.stream.EncodedFrame
 import app.androidwebcam.core.stream.StreamHub
@@ -13,9 +15,10 @@ import java.io.File
 /**
  * Development server used for browser end-to-end tests of the viewer. Only loopback
  * clients are accepted. Writes {"code": ..., "pair": ..., "fingerprint": ..., "pin": ...} to the info file.
+ * With an AAC file (ADTS), its sound is sent next to the picture like the phone's microphone.
  */
 fun main(args: Array<String>) {
-    require(args.size == 4) { "usage: <port> <file.h264> <jpegDir> <infoJsonOut>" }
+    require(args.size in 4..5) { "usage: <port> <file.h264> <jpegDir> <infoJsonOut> [file.aac]" }
     val port = args[0].toInt()
     val accessUnits = splitAccessUnits(File(args[1]).readBytes())
     val jpegs = File(args[2]).listFiles { f -> f.name.endsWith(".jpg") }!!.sortedBy { it.name }.map { it.readBytes() }
@@ -36,6 +39,13 @@ fun main(args: Array<String>) {
     )
     println("dev server on https://127.0.0.1:$port  code=${access.displayCode}")
 
+    // Picture and sound share one clock (µs since start), paced in real time like the phone.
+    val startNs = System.nanoTime()
+    fun waitUntil(us: Long) {
+        val ms = (startNs + us * 1000 - System.nanoTime()) / 1_000_000
+        if (ms > 0) Thread.sleep(ms)
+    }
+
     Thread({
         var index = 0L
         var configured = false
@@ -46,12 +56,29 @@ fun main(args: Array<String>) {
                     hub.publishConfig(VideoConfig(Avc.codecString(unit.sps!!), 1280, 720, Avc.decoderConfigurationRecord(unit.sps!!, unit.pps!!), 1))
                     configured = true
                 }
-                hub.publishFrame(EncodedFrame(unit.avcc, index * 33_333, unit.isKey, 1))
+                val ts = index * 1_000_000 / 30
+                waitUntil(ts)
+                hub.publishFrame(EncodedFrame(unit.avcc, ts, unit.isKey, 1))
                 index++
-                Thread.sleep(33)
             }
         }
     }, "h264-feeder").apply { isDaemon = true }.start()
+
+    if (args.size == 5) {
+        val sound = Adts.parse(File(args[4]).readBytes())
+        hub.publishAudioConfig(AudioConfig("mp4a.40.2", sound.rate, sound.channels, sound.asc, 1))
+        Thread({
+            var index = 0L
+            while (true) {
+                for (frame in sound.frames) {
+                    val ts = index * 1024 * 1_000_000 / sound.rate
+                    waitUntil(ts)
+                    hub.publishAudio(AudioFrame(frame, ts, 1))
+                    index++
+                }
+            }
+        }, "aac-feeder").apply { isDaemon = true }.start()
+    }
 
     Thread({
         while (true) {
@@ -63,6 +90,40 @@ fun main(args: Array<String>) {
     }, "mjpeg-feeder").apply { isDaemon = true }.start()
 
     Thread.currentThread().join()
+}
+
+/** Raw AAC frames and their AudioSpecificConfig from an ADTS stream (as written by ffmpeg -f adts). */
+private class Adts(val asc: ByteArray, val rate: Int, val channels: Int, val frames: List<ByteArray>) {
+    companion object {
+        private val RATES = intArrayOf(96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
+
+        fun parse(bytes: ByteArray): Adts {
+            val frames = ArrayList<ByteArray>()
+            var asc: ByteArray? = null
+            var rate = 0
+            var channels = 0
+            var i = 0
+            fun at(k: Int) = bytes[i + k].toInt() and 0xFF
+            while (i + 7 <= bytes.size) {
+                require(at(0) == 0xFF && at(1) and 0xF0 == 0xF0) { "not ADTS at byte $i" }
+                val header = if (at(1) and 1 == 1) 7 else 9
+                val objectType = (at(2) shr 6) + 1
+                val frequency = (at(2) shr 2) and 0xF
+                val ch = ((at(2) and 1) shl 2) or (at(3) shr 6)
+                val length = ((at(3) and 3) shl 11) or (at(4) shl 3) or (at(5) shr 5)
+                require(length > header && i + length <= bytes.size) { "bad ADTS frame at byte $i" }
+                frames.add(bytes.copyOfRange(i + header, i + length))
+                if (asc == null) {
+                    val bits = (objectType shl 11) or (frequency shl 7) or (ch shl 3)
+                    asc = byteArrayOf((bits shr 8).toByte(), bits.toByte())
+                    rate = RATES[frequency]
+                    channels = ch
+                }
+                i += length
+            }
+            return Adts(requireNotNull(asc) { "no AAC frames" }, rate, channels, frames)
+        }
+    }
 }
 
 /** Splits an Annex B elementary stream (encoded with AUD NAL units) into access units. */
