@@ -106,6 +106,40 @@ function inspectVideo(file) {
   };
 }
 
+/** The sound track of a recorded file: format, timing, decoding errors and loudness. */
+function inspectAudio(file) {
+  const info = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_entries',
+    'stream=codec_name,profile,sample_rate,channels,start_time,duration', '-of', 'json', file], { encoding: 'utf8' }));
+  const stream = info.streams[0];
+  if (!stream) return { codec: null };
+  const decoded = spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'frame=pts', '-of', 'csv=p=0', file],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const loudness = spawnSync('ffmpeg', ['-hide_banner', '-nostats', '-i', file, '-map', '0:a:0', '-af', 'volumedetect', '-f', 'null', '-'],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const mean = /mean_volume: (-?[0-9.]+) dB/.exec(loudness.stderr);
+  return {
+    codec: stream.codec_name,
+    profile: stream.profile,
+    sampleRate: Number(stream.sample_rate),
+    channels: stream.channels,
+    start: Number(stream.start_time),
+    duration: Number(stream.duration),
+    frames: decoded.stdout.split('\n').filter((line) => line.trim()).length,
+    meanVolume: mean ? Number(mean[1]) : -999,
+    decodeErrors: decoded.stderr.trim() || (decoded.status === 0 ? '' : 'exit ' + decoded.status),
+  };
+}
+
+/** Counts the blocks of sound the page plays (scheduled into its AudioContext). */
+function countSound() {
+  window.__awcSoundBlocks = 0;
+  const start = AudioBufferSourceNode.prototype.start;
+  AudioBufferSourceNode.prototype.start = function (...args) {
+    window.__awcSoundBlocks++;
+    return start.apply(this, args);
+  };
+}
+
 /** Starts a recording, records for ms, and returns the saved file (the stop button saves it). */
 async function record(page, ms) {
   await page.click('#btn-record');
@@ -177,6 +211,7 @@ async function record(page, ms) {
       await loginWithCode(page, info.code);
       const mode = await waitForPicture(page);
       check('MJPEG fallback renders', mode === 'mjpeg', 'mode=' + mode);
+      check('MJPEG: no sound (no sound button)', await page.isHidden('#btn-sound'));
       await page.waitForTimeout(1000);
       await page.screenshot({ path: `${outDir}/viewer-mjpeg-fallback.png` });
       check('no CSP violations in MJPEG mode', problems.length === 0, problems.join(' | '));
@@ -359,6 +394,14 @@ async function record(page, ms) {
       check('recording: about as long as recorded, 30 fps', video.duration > 2.5 && video.duration < 5.5 && Math.abs(video.frames / video.duration - 30) < 3,
         `${video.duration} s, ${video.frames} frames`);
       check('recording: starts with a keyframe and decodes without errors', video.firstKey && !video.decodeErrors, video.decodeErrors);
+      const sound = inspectAudio(await download.path());
+      console.log('      sound:', JSON.stringify(sound));
+      check('recording: with the phone\'s sound (AAC-LC, 48 kHz, mono)', sound.codec === 'aac' && sound.profile === 'LC' &&
+        sound.sampleRate === 48000 && sound.channels === 1, JSON.stringify(sound));
+      check('recording: sound as long as the picture and in sync with it', Math.abs(sound.duration + sound.start - video.duration) < 0.3 &&
+        sound.start >= 0 && sound.start < 0.1, `sound ${sound.start}+${sound.duration} s, picture ${video.duration} s`);
+      check('recording: sound decodes without errors and is audible', !sound.decodeErrors && sound.frames > 100 && sound.meanVolume > -35,
+        `${sound.frames} frames, ${sound.meanVolume} dB ${sound.decodeErrors}`);
       check('recording: nothing sent anywhere while recording', requests.every((path) => path === '/api/status'), requests.join(' '));
       check('after saving: recording ended, toast shown', (await page.isHidden('#rec-status')) && (await page.isVisible('#stats')) &&
         !(await page.getAttribute('#btn-record', 'class')).includes('recording') &&
@@ -404,6 +447,10 @@ async function record(page, ms) {
       check('phone gone: the recording is stopped and saved', secondVideo.codec === 'h264' && secondVideo.frames > 30 &&
         secondVideo.firstKey && !secondVideo.decodeErrors && second.suggestedFilename() !== first.suggestedFilename(), JSON.stringify(secondVideo));
       check('phone gone: told that the recording was saved', (await page.textContent('body')).includes('录像已停止并保存'));
+      const firstSound = inspectAudio(await first.path());
+      const secondSound = inspectAudio(await second.path());
+      check('both files have the sound', firstSound.codec === 'aac' && secondSound.codec === 'aac' && !firstSound.decodeErrors &&
+        !secondSound.decodeErrors && secondSound.start < 0.1, JSON.stringify([firstSound, secondSound]));
       check('no CSP violations or script errors (recording files)', problems.length === 0, problems.join(' | '));
       await page.unroute('**/api/status');
       await context.close();
@@ -449,8 +496,69 @@ async function record(page, ms) {
       check('no CSP violations or script errors (phone screen)', problems.length === 0, problems.join(' | '));
       await context.close();
     }
+
+    // 12) Sound: the phone's microphone is played here (live H.264 viewers only) and can be muted.
+    {
+      const { context, page, problems } = await newPage(browser, { locale: 'zh-CN' });
+      await context.addInitScript(countSound);
+      await loginWithCode(page, info.code);
+      check('sound test: live H.264 picture', (await waitForPicture(page)) === 'h264');
+      await page.waitForSelector('#btn-sound:not([hidden])', { timeout: 10000 });
+      await page.waitForFunction(() => window.__awcSoundBlocks > 40, null, { timeout: 10000 }).catch(() => {});
+      const playing = await page.evaluate(() => window.__awcSoundBlocks);
+      check('sound plays after logging in', playing > 40, playing + ' blocks');
+      check('sound button: on, in Chinese', (await page.getAttribute('#btn-sound', 'title')).includes('声音已打开') &&
+        (await page.getAttribute('#btn-sound', 'aria-pressed')) === 'true');
+      await page.click('#btn-sound');
+      const mutedAt = await page.evaluate(() => window.__awcSoundBlocks);
+      await page.waitForTimeout(1500);
+      const afterMute = await page.evaluate(() => window.__awcSoundBlocks);
+      check('mute: no more sound', afterMute === mutedAt && (await page.getAttribute('#btn-sound', 'title')).includes('声音已关闭'),
+        `${afterMute - mutedAt} blocks while muted`);
+      await page.click('#btn-sound');
+      await page.waitForTimeout(1500);
+      const again = (await page.evaluate(() => window.__awcSoundBlocks)) - afterMute;
+      check('sound on again', again > 40, again + ' blocks');
+      check('no CSP violations or script errors (sound)', problems.length === 0, problems.join(' | '));
+      await context.close();
+    }
   } finally {
     await browser.close();
+  }
+
+  // 13) Browsers play sound only after the viewer touched the page (autoplay policy). Opened without
+  //     a click (like the QR link), the page says how to turn the sound on, and the first touch does.
+  //     Checked through CDP, whose evaluations do not count as a touch (Playwright's do).
+  const strict = await chromium.launch({ args: ['--autoplay-policy=document-user-activation-required'] });
+  try {
+    const { context, page, problems } = await newPage(strict, { locale: 'zh-CN' });
+    await context.addInitScript(countSound);
+    const cdp = await context.newCDPSession(page);
+    const peek = async (expression) => (await cdp.send('Runtime.evaluate', { expression, returnByValue: true })).result.value;
+    const waitFor = async (expression, ms) => {
+      for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 200))) {
+        if (await peek(expression)) return true;
+      }
+      return false;
+    };
+    const login = await context.request.post(base + '/api/login', { headers: { Origin: base }, data: { code: info.code } });
+    check('no touch: logged in without touching the page', login.ok(), 'status ' + login.status());
+    await page.goto(base + '/');
+    const ready = await waitFor("!document.getElementById('btn-sound').hidden && document.getElementById('canvas').width > 300", 20000);
+    await new Promise((r) => setTimeout(r, 2500));
+    const before = await peek('window.__awcSoundBlocks');
+    const hint = await peek("[...document.querySelectorAll('.toast')].map((e) => e.textContent).join(' ')");
+    const pressed = await peek("document.getElementById('btn-sound').getAttribute('aria-pressed')");
+    check('no touch yet: no sound, the page says how to turn it on', ready && before === 0 && hint.includes('听到手机的声音') && pressed === 'false',
+      `ready=${ready}, ${before} blocks, "${hint}", pressed=${pressed}`);
+    await page.mouse.click(400, 300); // a touch of the picture
+    const playing = await waitFor('window.__awcSoundBlocks > 40', 10000);
+    check('the first touch turns the sound on', playing && (await peek("document.getElementById('btn-sound').getAttribute('aria-pressed')")) === 'true',
+      (await peek('window.__awcSoundBlocks')) + ' blocks');
+    check('no CSP violations or script errors (sound after a touch)', problems.length === 0, problems.join(' | '));
+    await context.close();
+  } finally {
+    await strict.close();
   }
   const failed = results.filter((r) => !r.ok).length;
   console.log(`\n${results.length - failed}/${results.length} checks passed`);

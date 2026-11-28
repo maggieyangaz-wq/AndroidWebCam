@@ -18,11 +18,30 @@ class VideoConfig(
 class EncodedFrame(val data: ByteArray, val timestampUs: Long, val isKey: Boolean, val generation: Int)
 
 /**
- * Fan-out of the live stream to viewers. Each viewer has a small bounded queue; when a
- * viewer cannot keep up, its queue is dropped and it resumes at the next keyframe
- * (requested immediately) so latency stays low instead of building up.
+ * Decoder configuration of the phone's sound for one audio encoder instance: AAC-LC
+ * ([codec] "mp4a.40.2") with its AudioSpecificConfig as [description].
  */
-class StreamHub(private val listener: Listener, private val queueCapacity: Int = 24) {
+class AudioConfig(
+    val codec: String,
+    val sampleRate: Int,
+    val channels: Int,
+    val description: ByteArray,
+    val generation: Int,
+)
+
+/** One AAC frame (raw, without ADTS header); [timestampUs] uses the same clock as the video frames. */
+class AudioFrame(val data: ByteArray, val timestampUs: Long, val generation: Int)
+
+/** Queue item: the sound stopped (microphone turned off, refused or unavailable). */
+object AudioOff
+
+/**
+ * Fan-out of the live stream (pictures and sound) to viewers. Each viewer has a small bounded
+ * queue; when a viewer cannot keep up, its queue is dropped and it resumes at the next keyframe
+ * (requested immediately) so latency stays low instead of building up. Sound goes only to these
+ * live viewers: never to single pictures (MJPEG, snapshots, AI agents).
+ */
+class StreamHub(private val listener: Listener, private val queueCapacity: Int = 64) {
     interface Listener {
         fun onKeyframeNeeded() {}
         fun onVideoDemandChanged(active: Boolean) {}
@@ -31,6 +50,11 @@ class StreamHub(private val listener: Listener, private val queueCapacity: Int =
 
     @Volatile
     var config: VideoConfig? = null
+        private set
+
+    /** Configuration of the current sound, or null while there is none. */
+    @Volatile
+    var audioConfig: AudioConfig? = null
         private set
 
     private val video = CopyOnWriteArrayList<VideoSubscriber>()
@@ -53,6 +77,21 @@ class StreamHub(private val listener: Listener, private val queueCapacity: Int =
         if (needKey) requestKeyframe()
     }
 
+    /** A new audio encoder started ([cfg]), or the sound stopped (null). */
+    fun publishAudioConfig(cfg: AudioConfig?) {
+        if (cfg == null && audioConfig == null) return
+        audioConfig = cfg
+        for (s in video) s.offerAudioConfig(cfg)
+    }
+
+    fun publishAudio(frame: AudioFrame) {
+        val current = audioConfig ?: return
+        if (frame.generation != current.generation) return
+        var needKey = false
+        for (s in video) if (s.offerAudio(frame)) needKey = true
+        if (needKey) requestKeyframe()
+    }
+
     fun publishJpeg(jpeg: ByteArray) {
         for (s in mjpeg) s.offer(jpeg)
     }
@@ -67,6 +106,7 @@ class StreamHub(private val listener: Listener, private val queueCapacity: Int =
     fun subscribeVideo(): VideoSubscriber {
         val subscriber = VideoSubscriber(queueCapacity)
         config?.let { subscriber.offerConfig(it) }
+        audioConfig?.let { subscriber.offerAudioConfig(it) }
         video.add(subscriber)
         if (video.size == 1) listener.onVideoDemandChanged(true)
         lastKeyRequest.set(0)
@@ -87,14 +127,26 @@ class StreamHub(private val listener: Listener, private val queueCapacity: Int =
         @Volatile var droppedBursts = 0
             private set
 
-        /** Next [VideoConfig] or [EncodedFrame], or null on timeout. */
+        /** Next [VideoConfig], [EncodedFrame], [AudioConfig], [AudioFrame] or [AudioOff], or null on timeout. */
         fun next(timeoutMs: Long): Any? = queue.poll(timeoutMs, TimeUnit.MILLISECONDS)
 
         @Synchronized
         internal fun offerConfig(cfg: VideoConfig) {
+            // A new picture stream: frames of the old one are useless now, a pending sound setting is not.
+            val soundConfig = queue.lastOrNull { it is AudioConfig || it === AudioOff }
             queue.clear()
             queue.offer(cfg)
+            if (soundConfig != null) queue.offer(soundConfig)
             waitingForKey = true
+        }
+
+        @Synchronized
+        internal fun offerAudioConfig(cfg: AudioConfig?) {
+            val item = cfg ?: AudioOff
+            if (!queue.offer(item)) {
+                dropBacklog()
+                queue.offer(item)
+            }
         }
 
         /** Returns true when a keyframe should be requested for this subscriber. */
@@ -105,15 +157,29 @@ class StreamHub(private val listener: Listener, private val queueCapacity: Int =
                 waitingForKey = false
             }
             if (!queue.offer(frame)) {
-                // Viewer is too slow: drop the backlog but keep the latest config.
-                val cfg = queue.firstOrNull { it is VideoConfig }
-                queue.clear()
-                if (cfg != null) queue.offer(cfg)
-                waitingForKey = true
-                droppedBursts++
+                dropBacklog()
                 return true
             }
             return false
+        }
+
+        /** Sound keeps flowing while the picture waits for its next keyframe. */
+        @Synchronized
+        internal fun offerAudio(frame: AudioFrame): Boolean {
+            if (queue.offer(frame)) return false
+            dropBacklog()
+            return true
+        }
+
+        /** Viewer is too slow: drop the backlog but keep the latest configurations, resume at a keyframe. */
+        private fun dropBacklog() {
+            val pictureConfig = queue.lastOrNull { it is VideoConfig }
+            val soundConfig = queue.lastOrNull { it is AudioConfig || it === AudioOff }
+            queue.clear()
+            if (pictureConfig != null) queue.offer(pictureConfig)
+            if (soundConfig != null) queue.offer(soundConfig)
+            waitingForKey = true
+            droppedBursts++
         }
 
         /** Called by the viewer connection when its decoder needs a fresh keyframe. */

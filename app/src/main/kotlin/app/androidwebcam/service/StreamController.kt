@@ -14,6 +14,13 @@ enum class Phase { IDLE, STARTING, RUNNING, ERROR }
 
 enum class ErrorKind { CAMERA_PERMISSION, PORT_IN_USE, NO_CAMERA, CAMERA, ENCODER, OTHER }
 
+/**
+ * Sound for live viewers: OFF (setting off), NO_PERMISSION (microphone refused: picture only),
+ * STANDBY (on, microphone unused until someone watches the live video), LIVE (microphone in use),
+ * UNAVAILABLE (the microphone could not be used, e.g. taken by a call).
+ */
+enum class AudioState { OFF, NO_PERMISSION, STANDBY, LIVE, UNAVAILABLE }
+
 /** The latest single picture taken by a logged-in client such as an AI tool (/api/snapshot). */
 data class SnapshotRecord(val address: String, val client: String, val atEpochMs: Long)
 
@@ -51,6 +58,7 @@ data class StreamState(
     /** The phone key's pin (set up on the cloud relay), known while streaming. */
     val phonePin: String? = null,
     val cloudDetail: String? = null,
+    val audio: AudioState = AudioState.OFF,
 )
 
 /**

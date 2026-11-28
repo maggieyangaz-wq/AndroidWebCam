@@ -20,6 +20,12 @@
       recordNewSize: 'the picture changed its size, e.g. the phone was turned',
       recordLarge: 'the file reached its maximum size',
       recordEnded: 'Disconnected: the recording was stopped and saved on this device.',
+      recordNewSound: 'the phone\'s sound changed its format',
+      soundOn: 'Sound on (tap to mute)',
+      soundOff: 'Sound off (tap to hear the phone)',
+      soundTap: 'Tap 🔇 to hear the phone\'s sound.',
+      soundUnsupported: 'This browser cannot play the phone\'s sound (recordings still include it).',
+      soundCompat: 'No sound in compatibility mode (MJPEG).',
       fullscreen: 'Fullscreen',
       logout: 'Disconnect',
       invalid: 'Wrong code. {n} attempt(s) left before a temporary lock.',
@@ -82,6 +88,12 @@
       recordNewSize: '画面尺寸变了，例如手机转了方向',
       recordLarge: '文件已达到大小上限',
       recordEnded: '连接已断开，录像已停止并保存到这台设备。',
+      recordNewSound: '手机的声音格式变了',
+      soundOn: '声音已打开（点一下静音）',
+      soundOff: '声音已关闭（点一下听手机的声音）',
+      soundTap: '点 🔇 就能听到手机的声音。',
+      soundUnsupported: '这个浏览器不能播放手机的声音（录像里仍然有声音）。',
+      soundCompat: '兼容模式（MJPEG）没有声音。',
       fullscreen: '全屏',
       logout: '断开连接',
       invalid: '访问码错误，再错 {n} 次将被暂时锁定。',
@@ -149,6 +161,14 @@
   let ctx = null;
   let lastConfig = null; // the phone's latest decoder configuration (H.264), also used by recordings
   let recording = null; // see "recording" below
+  let audioConfig = null; // the phone's sound (AAC), if it sends any: played here and recorded with the picture
+  let audioDecoder = null;
+  let audioGeneration = 0;
+  let audioCtx = null;
+  let audioMuted = false; // this viewer turned the sound off
+  let audioPlayable = true; // false: this browser cannot decode the sound
+  let audioPlayHead = 0;
+  let audioHintShown = false;
 
   // Liveness. The phone answers every ping (H.264) or status request (MJPEG); without an answer for
   // SIGNAL_TIMEOUT_MS it is gone (Wi-Fi lost, streaming stopped, app ended): a phone that vanishes from
@@ -243,6 +263,10 @@
     $('login-form').addEventListener('submit', onLoginSubmit);
     $('btn-snapshot').addEventListener('click', snapshot);
     $('btn-record').addEventListener('click', toggleRecording);
+    $('btn-sound').addEventListener('click', toggleSound);
+    // Browsers start sound only after the viewer touched the page: any touch turns it on (unless muted).
+    document.addEventListener('pointerdown', () => { if (audioConfig && !audioMuted) startAudioOutput(); }, true);
+    document.addEventListener('keydown', () => { if (audioConfig && !audioMuted) startAudioOutput(); }, true);
     $('btn-fullscreen').addEventListener('click', toggleFullscreen);
     $('btn-logout').addEventListener('click', logout);
     $('btn-ai').addEventListener('click', openAiPanel);
@@ -309,6 +333,9 @@
     stopRecording(t('recordEnded'));
     stopped = true;
     lastConfig = null;
+    audioConfig = null;
+    closeAudioDecoder();
+    updateSoundUi();
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
     closeSocket();
     closeDecoder();
@@ -472,6 +499,9 @@
       ws = null;
       if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
       closeDecoder();
+      audioConfig = null; // sent again by the next connection
+      closeAudioDecoder();
+      updateSoundUi();
       if (stopped || mode !== 'h264') return;
       clearPicture();
       // The phone ended this session while it was watched (new access code).
@@ -515,6 +545,7 @@
   function onText(text) {
     let message;
     try { message = JSON.parse(text); } catch (e) { return; }
+    if (message.type === 'audio-config' || message.type === 'audio-off') { onAudioConfig(message.type === 'audio-config' ? message : null); return; }
     if (message.type !== 'config') return;
     lastConfig = message;
     if (recording && recording.kind === 'h264') recordConfig(message);
@@ -568,9 +599,11 @@
     bytes += buffer.byteLength;
     if (buffer.byteLength < 11) return;
     const view = new DataView(buffer);
-    if (view.getUint8(0) !== 1) return;
-    const key = (view.getUint8(1) & 1) === 1;
+    const type = view.getUint8(0);
     const timestamp = view.getUint32(2) * 4294967296 + view.getUint32(6);
+    if (type === 2) { onAudioFrame(buffer, timestamp); return; }
+    if (type !== 1) return;
+    const key = (view.getUint8(1) & 1) === 1;
     // Recorded as received, whether or not this device manages to decode every frame.
     if (recording && recording.kind === 'h264') recordFrame(buffer, key, timestamp);
     if (!decoder || decoder.state !== 'configured') return;
@@ -621,6 +654,10 @@
   function fallbackToMjpeg() {
     if (mode === 'mjpeg') return;
     stopRecording(t('recordSaved')); // a recording of the H.264 stream ends here
+    if (audioConfig) toast(t('soundCompat'));
+    audioConfig = null;
+    closeAudioDecoder();
+    updateSoundUi();
     mode = 'mjpeg';
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
     closeSocket();
@@ -650,6 +687,150 @@
     };
     img.src = '/mjpeg?t=' + Date.now();
     if (announce) toast(t('compat'));
+  }
+
+  // ------------------------------------------------------------- sound
+  //
+  // The phone sends its microphone's sound (AAC) next to the H.264 picture, only to live viewers in
+  // the network. It is decoded here (WebCodecs) and played with a short buffer; recordings store it
+  // as it arrives. Compatibility mode (MJPEG) and single pictures have no sound.
+
+  const AUDIO_START_LEAD = 0.12; // seconds of sound buffered when playback (re)starts
+  const AUDIO_MIN_LEAD = 0.02;
+  const AUDIO_MAX_LEAD = 0.5; // more than this behind: start again with fresh sound
+
+  function onAudioConfig(message) {
+    audioConfig = message;
+    if (recording && recording.kind === 'h264') recordAudioConfig(message);
+    configureAudio(message);
+    updateSoundUi();
+  }
+
+  async function configureAudio(message) {
+    const generation = ++audioGeneration;
+    closeAudioDecoder();
+    if (!message) return;
+    const config = {
+      codec: message.codec,
+      sampleRate: message.sampleRate,
+      numberOfChannels: message.channels,
+      description: base64ToBytes(message.description),
+    };
+    let supported = false;
+    try {
+      supported = typeof window.AudioDecoder === 'function' && (await AudioDecoder.isConfigSupported(config)).supported === true;
+    } catch (e) {
+      supported = false;
+    }
+    if (generation !== audioGeneration || stopped || audioConfig !== message) return;
+    audioPlayable = supported;
+    if (!supported) {
+      if (!audioHintShown) { audioHintShown = true; toast(t('soundUnsupported')); }
+      updateSoundUi();
+      return;
+    }
+    try {
+      const audioDecoderNow = new AudioDecoder({ output: onAudioData, error: () => { if (audioDecoder === audioDecoderNow) closeAudioDecoder(); } });
+      audioDecoderNow.configure(config);
+      audioDecoder = audioDecoderNow;
+    } catch (e) {
+      audioPlayable = false;
+    }
+    if (!audioMuted) startAudioOutput();
+    updateSoundUi();
+    // The browser may wait for a touch of the page before it plays sound: say so once.
+    setTimeout(() => {
+      if (audioConfig && mode === 'h264' && !stopped && !audioMuted && audioPlayable && !soundPlaying() && !audioHintShown) {
+        audioHintShown = true;
+        toast(t('soundTap'));
+      }
+    }, 1500);
+  }
+
+  function closeAudioDecoder() {
+    if (audioDecoder) {
+      try { if (audioDecoder.state !== 'closed') audioDecoder.close(); } catch (e) { /* ignore */ }
+      audioDecoder = null;
+    }
+  }
+
+  function onAudioFrame(buffer, timestamp) {
+    if (!audioConfig) return;
+    if (recording && recording.kind === 'h264') recordAudio(buffer, timestamp);
+    if (!soundPlaying() || !audioDecoder || audioDecoder.state !== 'configured') return;
+    if (audioDecoder.decodeQueueSize > 20) return; // this device is too busy: skip sound, keep the picture
+    try {
+      audioDecoder.decode(new EncodedAudioChunk({ type: 'key', timestamp, data: new Uint8Array(buffer, 10) }));
+    } catch (e) {
+      closeAudioDecoder();
+    }
+  }
+
+  function onAudioData(data) {
+    try {
+      if (!soundPlaying()) return;
+      const frames = data.numberOfFrames;
+      const channels = data.numberOfChannels;
+      const out = audioCtx.createBuffer(channels, frames, data.sampleRate);
+      const plane = new Float32Array(frames);
+      for (let c = 0; c < channels; c++) {
+        data.copyTo(plane, { planeIndex: c, format: 'f32-planar' });
+        out.copyToChannel(plane, c);
+      }
+      const now = audioCtx.currentTime;
+      if (audioPlayHead < now + AUDIO_MIN_LEAD || audioPlayHead > now + AUDIO_MAX_LEAD) audioPlayHead = now + AUDIO_START_LEAD;
+      const source = audioCtx.createBufferSource();
+      source.buffer = out;
+      source.connect(audioCtx.destination);
+      source.start(audioPlayHead);
+      audioPlayHead += out.duration;
+    } catch (e) {
+      // a single block of sound is lost
+    } finally {
+      data.close();
+    }
+  }
+
+  function soundPlaying() {
+    return !audioMuted && audioPlayable && !!audioCtx && audioCtx.state === 'running';
+  }
+
+  /** Creates or resumes the page's audio output (browsers allow it once the viewer touched the page). */
+  function startAudioOutput() {
+    if (!audioCtx) {
+      const Context = window.AudioContext || window.webkitAudioContext;
+      if (!Context) { audioPlayable = false; return; }
+      try {
+        audioCtx = new Context({ latencyHint: 'interactive' });
+      } catch (e) {
+        audioPlayable = false;
+        return;
+      }
+      audioCtx.onstatechange = updateSoundUi;
+    }
+    if (audioCtx.state === 'suspended') audioCtx.resume().then(updateSoundUi, () => {});
+    updateSoundUi();
+  }
+
+  function toggleSound() {
+    if (soundPlaying()) {
+      audioMuted = true;
+    } else {
+      audioMuted = false;
+      startAudioOutput();
+    }
+    updateSoundUi();
+  }
+
+  function updateSoundUi() {
+    const button = $('btn-sound');
+    button.hidden = !audioConfig || mode !== 'h264' || stopped;
+    const on = soundPlaying();
+    button.textContent = on ? '\u{1F50A}' : '\u{1F507}';
+    button.classList.toggle('muted', !on);
+    button.title = audioPlayable ? t(on ? 'soundOn' : 'soundOff') : t('soundUnsupported');
+    button.setAttribute('aria-label', button.title);
+    button.setAttribute('aria-pressed', on ? 'true' : 'false');
   }
 
   // ------------------------------------------------------------- toolbar
@@ -767,22 +948,30 @@
       (recording.file.bytes / 1e6).toFixed(1) + ' MB';
   }
 
-  // H.264 → MP4
+  // H.264 (+ AAC sound) → MP4
 
   function newMp4(config) {
     return {
       config,
       description: base64ToBytes(config.description),
       startedAt: Date.now(),
-      samples: 0,
+      samples: 0, // pictures
       sizes: [],
-      times: [], // start of each frame in MP4_TIMESCALE ticks
+      times: [], // start of each picture in MP4_TIMESCALE ticks
       keys: [], // numbers (from 1) of the keyframes
+      audio: null, // the sound track, created with the first sound after the first picture
+      videoPending: [], // samples not yet written, gathered into chunks (one per track at a time)
+      audioPending: [],
+      videoChunks: [], // [offset in the media data, sample count]
+      audioChunks: [],
+      written: 0, // bytes of media data written into parts and blobs
       parts: [],
       partBytes: 0,
       blobs: [],
-      bytes: 0,
+      bytes: 0, // all samples, written or pending
       origin: 0, // phone timestamp (µs) of tick 0
+      lastTimestamp: 0, // phone timestamp (µs) of the latest picture
+      lastArrival: 0, // when it arrived (performance.now(), ms)
       frameTicks: MP4_TIMESCALE / 30,
       waitingKey: true,
     };
@@ -814,22 +1003,91 @@
     } else {
       const last = file.times[file.samples - 1];
       ticks = Math.round((timestamp - file.origin) * MP4_TIMESCALE / 1e6);
-      if (ticks <= last || ticks - last > 10 * MP4_TIMESCALE) {
-        // The phone's clock jumped (e.g. its encoder restarted): continue one frame later.
+      if (ticks <= last || ticks - last > 600 * MP4_TIMESCALE) {
+        // The phone's clock jumped: continue one frame later. (A pause of the picture, e.g. while
+        // another app used the camera, stays in the file: the sound goes on meanwhile.)
         ticks = last + file.frameTicks;
         file.origin = timestamp - ticks * 1e6 / MP4_TIMESCALE;
       } else if (ticks - last <= MP4_TIMESCALE / 2) {
         file.frameTicks = ticks - last;
       }
     }
+    file.lastTimestamp = timestamp;
+    file.lastArrival = performance.now();
     const data = new Uint8Array(buffer, 10);
+    if (key || file.videoPending.length >= 120) flushChunks(file); // picture chunks start at keyframes
     file.samples++;
     file.sizes.push(data.byteLength);
     file.times.push(ticks);
     if (key) file.keys.push(file.samples);
     file.bytes += data.byteLength;
-    file.parts.push(data);
-    file.partBytes += data.byteLength;
+    file.videoPending.push(data);
+  }
+
+  const AAC_FRAME = 1024; // samples per AAC frame
+
+  function sameAudio(a, b) {
+    return a.codec === b.codec && a.sampleRate === b.sampleRate && a.channels === b.channels && a.description === b.description;
+  }
+
+  /** The phone's sound started, changed or stopped (null) while recording. */
+  function recordAudioConfig(config) {
+    const file = recording.file;
+    if (!config || !file.audio || sameAudio(file.audio.config, config)) return;
+    if (!file.audio.times.length) { file.audio = null; return; }
+    // Another sound format (rare): an MP4 track has one format, so continue in a new file.
+    nextRecordingFile(newMp4(file.config), t('recordNewSound'));
+    send({ type: 'keyframe' });
+  }
+
+  function recordAudio(buffer, timestamp) {
+    const file = recording.file;
+    if (!file.samples || !audioConfig) return; // a file starts with the picture's first keyframe
+    if (!file.audio) {
+      file.audio = { config: audioConfig, description: base64ToBytes(audioConfig.description), rate: audioConfig.sampleRate,
+        channels: audioConfig.channels, sizes: [], times: [], bytes: 0, shift: 0 };
+    }
+    const track = file.audio;
+    if (!sameAudio(track.config, audioConfig)) return;
+    // Sound and picture share the phone's clock; should they ever not, the sound is placed at its arrival.
+    const phoneNow = file.lastTimestamp + (performance.now() - file.lastArrival) * 1000;
+    let ts = timestamp + track.shift;
+    if (Math.abs(ts - phoneNow) > 5e6) {
+      track.shift = Math.round(phoneNow - timestamp);
+      ts = timestamp + track.shift;
+    }
+    let ticks = Math.round((ts - file.origin) * track.rate / 1e6); // in samples since the first picture
+    if (ticks < 0) return;
+    const n = track.times.length;
+    if (n) {
+      const expected = track.times[n - 1] + AAC_FRAME;
+      if (ticks < expected - AAC_FRAME) return; // the sound got ahead of the picture: leave one frame out
+      if (ticks < expected + AAC_FRAME / 2) ticks = expected; // seamless, unless sound was really missing
+    }
+    const data = new Uint8Array(buffer, 10);
+    track.sizes.push(data.byteLength);
+    track.times.push(ticks);
+    track.bytes += data.byteLength;
+    file.bytes += data.byteLength;
+    file.audioPending.push(data);
+    if (file.audioPending.length >= 200) flushChunks(file); // e.g. the picture stalls
+  }
+
+  /** Writes the gathered samples: a chunk of pictures, then a chunk of sound (interleaved). */
+  function flushChunks(file) {
+    writeChunk(file, file.videoPending, file.videoChunks);
+    writeChunk(file, file.audioPending, file.audioChunks);
+  }
+
+  function writeChunk(file, pending, chunks) {
+    if (!pending.length) return;
+    chunks.push([file.written, pending.length]);
+    for (const data of pending) {
+      file.parts.push(data);
+      file.partBytes += data.byteLength;
+      file.written += data.byteLength;
+    }
+    pending.length = 0;
     if (file.partBytes >= RECORD_BLOB_BYTES) flushParts(file);
   }
 
@@ -866,54 +1124,104 @@
 
   const fullBox = (type, flags, ...parts) => box(type, u32s([flags]), ...parts); // version 0
 
-  /** The MP4 file: ftyp and moov (all tables) first, so players can start right away, then the frames. */
+  /** The MP4 file: ftyp and moov (all tables) first, so players can start right away, then the samples. */
   function mp4Blob(file) {
+    flushChunks(file);
     flushParts(file);
     const ftyp = box('ftyp', ascii('isom'), u32s([512]), ascii('isomiso2avc1mp41'));
     const dataStart = ftyp.length + movieBox(file, 0).length + 8;
     const mdatHeader = new Uint8Array(8);
-    mdatHeader.set(u32s([8 + file.bytes]));
+    mdatHeader.set(u32s([8 + file.written]));
     mdatHeader.set(ascii('mdat'), 4);
     return new Blob([ftyp, movieBox(file, dataStart), mdatHeader].concat(file.blobs), { type: 'video/mp4' });
   }
 
-  /** moov: one H.264 track whose frames are one chunk at dataStart. Rotation is already applied by the phone. */
-  function movieBox(file, dataStart) {
-    const n = file.samples;
-    const runs = []; // [frame count, duration in ticks]
-    let ticks = 0;
-    for (let i = 0; i < n; i++) {
-      const duration = i + 1 < n ? file.times[i + 1] - file.times[i] : file.frameTicks;
-      ticks += duration;
+  /** stts entries [count, duration] from the start times of the samples. */
+  function durationRuns(times, lastDuration) {
+    const runs = [];
+    let total = 0;
+    for (let i = 0; i < times.length; i++) {
+      const duration = i + 1 < times.length ? times[i + 1] - times[i] : lastDuration;
+      total += duration;
       const last = runs[runs.length - 1];
       if (last && last[1] === duration) last[0]++;
       else runs.push([1, duration]);
     }
-    const ms = Math.round(ticks * 1000 / MP4_TIMESCALE);
+    return { runs, total };
+  }
+
+  /** stsz, stsc and stco of one track: its samples in its chunks, at dataStart + their offset. */
+  function sampleTables(sizes, chunks, dataStart) {
+    const perChunk = []; // [first chunk, samples per chunk, sample description]
+    chunks.forEach(([, count], i) => {
+      if (!perChunk.length || perChunk[perChunk.length - 1][1] !== count) perChunk.push([i + 1, count, 1]);
+    });
+    return [
+      fullBox('stsc', 0, u32s([perChunk.length].concat(perChunk.flat()))),
+      fullBox('stsz', 0, u32s([0, sizes.length].concat(sizes))),
+      fullBox('stco', 0, u32s([chunks.length].concat(chunks.map(([offset]) => dataStart + offset)))),
+    ];
+  }
+
+  /** moov: the H.264 track (rotation already applied by the phone) and, if the phone sent sound, the AAC track. */
+  function movieBox(file, dataStart) {
+    const video = durationRuns(file.times, file.frameTicks);
+    const videoMs = Math.round(video.total * 1000 / MP4_TIMESCALE);
     const created = Math.floor(file.startedAt / 1000) + 2082844800; // seconds since 1904
     const matrix = u32s([0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000]); // identity: never mirrored
     const width = file.config.width;
     const height = file.config.height;
     const avc1 = box('avc1', zeros(6), u16(1), zeros(16), u16(width), u16(height), u32s([0x480000, 0x480000, 0]), u16(1),
       zeros(32), u16(0x18), u16(0xffff), box('avcC', file.description));
-    const stbl = box('stbl',
-      fullBox('stsd', 0, u32s([1]), avc1),
-      fullBox('stts', 0, u32s([runs.length].concat(runs.flat()))),
-      fullBox('stss', 0, u32s([file.keys.length].concat(file.keys))),
-      fullBox('stsc', 0, u32s([1, 1, n, 1])),
-      fullBox('stsz', 0, u32s([0, n].concat(file.sizes))),
-      fullBox('stco', 0, u32s([1, dataStart])));
+    const videoTrak = box('trak',
+      fullBox('tkhd', 3, u32s([created, created, 1, 0, videoMs]), zeros(16), matrix, u32s([width * 0x10000, height * 0x10000])),
+      box('mdia',
+        fullBox('mdhd', 0, u32s([created, created, MP4_TIMESCALE, video.total]), u16(0x55c4), u16(0)), // language "und"
+        fullBox('hdlr', 0, u32s([0]), ascii('vide'), zeros(12), ascii('VideoHandler'), [0]),
+        box('minf',
+          fullBox('vmhd', 1, zeros(8)),
+          box('dinf', fullBox('dref', 0, u32s([1]), fullBox('url ', 1))),
+          box('stbl',
+            fullBox('stsd', 0, u32s([1]), avc1),
+            fullBox('stts', 0, u32s([video.runs.length].concat(video.runs.flat()))),
+            fullBox('stss', 0, u32s([file.keys.length].concat(file.keys))),
+            ...sampleTables(file.sizes, file.videoChunks, dataStart)))));
+    const audio = file.audio && file.audio.times.length ? audioTrak(file.audio, file.audioChunks, dataStart, created, matrix) : null;
+    const ms = Math.max(videoMs, audio ? audio.endMs : 0);
     return box('moov',
-      fullBox('mvhd', 0, u32s([created, created, 1000, ms, 0x10000]), u16(0x100), zeros(10), matrix, zeros(24), u32s([2])),
-      box('trak',
-        fullBox('tkhd', 3, u32s([created, created, 1, 0, ms]), zeros(16), matrix, u32s([width * 0x10000, height * 0x10000])),
-        box('mdia',
-          fullBox('mdhd', 0, u32s([created, created, MP4_TIMESCALE, ticks]), u16(0x55c4), u16(0)), // language "und"
-          fullBox('hdlr', 0, u32s([0]), ascii('vide'), zeros(12), ascii('VideoHandler'), [0]),
-          box('minf',
-            fullBox('vmhd', 1, zeros(8)),
-            box('dinf', fullBox('dref', 0, u32s([1]), fullBox('url ', 1))),
-            stbl))));
+      fullBox('mvhd', 0, u32s([created, created, 1000, ms, 0x10000]), u16(0x100), zeros(10), matrix, zeros(24), u32s([audio ? 3 : 2])),
+      videoTrak,
+      ...(audio ? [audio.trak] : []));
+  }
+
+  /** The sound track (AAC-LC): starts where its first sample belongs on the picture's timeline (edit list). */
+  function audioTrak(track, chunks, dataStart, created, matrix) {
+    const start = track.times[0];
+    const sound = durationRuns(track.times.map((ticks) => ticks - start), AAC_FRAME);
+    const startMs = Math.round(start * 1000 / track.rate);
+    const soundMs = Math.round(sound.total * 1000 / track.rate);
+    const seconds = sound.total / track.rate;
+    const bitrate = Math.round(track.bytes * 8 / Math.max(seconds, 0.001));
+    const decoderInfo = [0x05, track.description.length].concat(Array.from(track.description));
+    const decoderConfig = [0x04, 13 + decoderInfo.length, 0x40, 0x15, 0, 0x03, 0x00].concat(Array.from(u32s([bitrate, bitrate])), decoderInfo);
+    const esDescriptor = [0x03, 3 + decoderConfig.length + 3, 0, 0, 0].concat(decoderConfig, [0x06, 1, 0x02]);
+    const mp4a = box('mp4a', zeros(6), u16(1), zeros(8), u16(track.channels), u16(16), zeros(4), u32s([track.rate * 0x10000]),
+      fullBox('esds', 0, esDescriptor));
+    const edits = startMs > 0 ? [[startMs, 0xffffffff, 0x10000], [soundMs, 0, 0x10000]] : [[soundMs, 0, 0x10000]];
+    const trak = box('trak',
+      fullBox('tkhd', 3, u32s([created, created, 2, 0, startMs + soundMs]), zeros(8), u16(0), u16(1), u16(0x100), u16(0), matrix, u32s([0, 0])),
+      box('edts', fullBox('elst', 0, u32s([edits.length].concat(edits.flat())))),
+      box('mdia',
+        fullBox('mdhd', 0, u32s([created, created, track.rate, sound.total]), u16(0x55c4), u16(0)),
+        fullBox('hdlr', 0, u32s([0]), ascii('soun'), zeros(12), ascii('SoundHandler'), [0]),
+        box('minf',
+          fullBox('smhd', 0, zeros(4)),
+          box('dinf', fullBox('dref', 0, u32s([1]), fullBox('url ', 1))),
+          box('stbl',
+            fullBox('stsd', 0, u32s([1]), mp4a),
+            fullBox('stts', 0, u32s([sound.runs.length].concat(sound.runs.flat()))),
+            ...sampleTables(track.sizes, chunks, dataStart)))));
+    return { trak, endMs: startMs + soundMs };
   }
 
   // Compatibility mode (MJPEG) → MediaRecorder
