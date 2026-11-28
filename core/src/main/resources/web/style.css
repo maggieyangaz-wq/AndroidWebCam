@@ -52,3 +52,16 @@ body.immersive #toolbar { display: none; }
 .sheet summary { cursor: pointer; font-weight: 600; }
 #ai-key-status { margin-left: 8px; }
 .toast { position: fixed; left: 50%; top: 16px; transform: translateX(-50%); background: rgba(20, 27, 36, .95); padding: 10px 16px; border-radius: 10px; font-size: 14px; max-width: 90vw; z-index: 30; }
+/* Record button: a red dot, a red square while recording (drawn here, so it looks the same everywhere). */
+#toolbar #btn-record::before { content: ""; display: block; width: .8em; height: .8em; margin: .1em; border-radius: 50%; background: var(--danger); }
+#toolbar #btn-record.recording::before { width: .64em; height: .64em; margin: .18em; border-radius: 2px; }
+#toolbar #btn-record.recording { background: rgba(255, 107, 107, .18); }
+.rec { color: var(--danger); font-weight: 700; font-variant-numeric: tabular-nums; }
+/* Narrow screens: the text gives way (shortened with "…"), the buttons always stay visible. */
+#toolbar button, .badge { flex: none; }
+#stats, .rec { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 520px) {
+  #toolbar { gap: 4px; padding-left: 8px; padding-right: 8px; }
+  #toolbar button { padding: 6px 7px; }
+  #toolbar.recording .badge { display: none; }
+}
