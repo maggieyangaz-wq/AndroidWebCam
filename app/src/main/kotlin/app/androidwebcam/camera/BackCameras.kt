@@ -1,12 +1,10 @@
 package app.androidwebcam.camera
 
 import android.content.Context
-import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
-import android.os.Build
 import android.util.Range
 import android.util.Size
 import app.androidwebcam.Quality
@@ -25,7 +23,6 @@ data class BackCamera(
     val hasFlash: Boolean,
     val zoomMin: Float,
     val zoomMax: Float,
-    val activeArray: Rect?,
     val continuousVideoAf: Boolean,
 )
 
@@ -40,7 +37,7 @@ object BackCameras {
             val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
             if (CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE !in caps) continue // depth-only etc.
             val fov = horizontalFov(chars)
-            val zoomRange: Range<Float>? = if (Build.VERSION.SDK_INT >= 30) chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
+            val zoomRange: Range<Float>? = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             val maxDigital = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
             val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
             result.add(
@@ -52,7 +49,6 @@ object BackCameras {
                     hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true,
                     zoomMin = zoomRange?.lower?.coerceAtLeast(1f) ?: 1f,
                     zoomMax = (zoomRange?.upper ?: maxDigital).coerceAtLeast(1f).coerceAtMost(10f),
-                    activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE),
                     continuousVideoAf = CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO in afModes,
                 ),
             )

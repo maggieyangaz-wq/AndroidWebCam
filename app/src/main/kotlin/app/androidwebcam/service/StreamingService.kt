@@ -10,7 +10,6 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import app.androidwebcam.AndroidLogger
 import app.androidwebcam.SettingsStore
@@ -56,11 +55,7 @@ class StreamingService : Service(), StreamSession.Host {
         }
         return try {
             val notification = notifications.streaming(0, null)
-            if (Build.VERSION.SDK_INT >= 30) {
-                startForeground(Notifications.ID_STREAMING, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
-            } else {
-                startForeground(Notifications.ID_STREAMING, notification)
-            }
+            startForeground(Notifications.ID_STREAMING, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
             true
         } catch (e: Exception) {
             AndroidLogger.e("startForeground failed", e)
@@ -77,10 +72,10 @@ class StreamingService : Service(), StreamSession.Host {
             acquire(MAX_WAKE_LOCK_MS)
         }
         val wifi = applicationContext.getSystemService(WifiManager::class.java) ?: return
-        val modes = when {
-            Build.VERSION.SDK_INT >= 34 -> listOf(WifiManager.WIFI_MODE_FULL_LOW_LATENCY)
-            Build.VERSION.SDK_INT >= 29 -> listOf(WifiManager.WIFI_MODE_FULL_HIGH_PERF, WifiManager.WIFI_MODE_FULL_LOW_LATENCY)
-            else -> listOf(WifiManager.WIFI_MODE_FULL_HIGH_PERF)
+        val modes = if (Build.VERSION.SDK_INT >= 34) {
+            listOf(WifiManager.WIFI_MODE_FULL_LOW_LATENCY)
+        } else {
+            listOf(WifiManager.WIFI_MODE_FULL_HIGH_PERF, WifiManager.WIFI_MODE_FULL_LOW_LATENCY)
         }
         for (mode in modes) {
             try {
@@ -106,7 +101,7 @@ class StreamingService : Service(), StreamSession.Host {
         session = null
         releaseLocks()
         StreamController.update { if (it.phase == Phase.ERROR) it else StreamState() }
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 

@@ -2,7 +2,6 @@ package app.androidwebcam.camera
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Rect
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraDevice
@@ -11,12 +10,10 @@ import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
-import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Range
 import android.view.Surface
-import androidx.core.os.HandlerCompat
 import app.androidwebcam.core.Logger
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
@@ -91,7 +88,7 @@ class CameraSource(
     private fun openDevice() {
         if (closed || device != null) return
         try {
-            if (Build.VERSION.SDK_INT >= 28) manager.openCamera(camera.id, executor, stateCallback) else manager.openCamera(camera.id, stateCallback, handler)
+            manager.openCamera(camera.id, executor, stateCallback)
         } catch (e: CameraAccessException) {
             logger.w("openCamera failed", e)
             listener.onCameraProblem(e.reason.toString(), recoverable = true)
@@ -140,28 +137,28 @@ class CameraSource(
 
     private fun createSession(d: CameraDevice) {
         val surface = target ?: return
-        val callback = object : CameraCaptureSession.StateCallback() {
-            override fun onConfigured(s: CameraCaptureSession) {
-                if (closed || device !== d) {
-                    s.close()
-                    return
-                }
-                session = s
-                if (applyRequest()) listener.onCameraRunning()
-            }
-
-            override fun onConfigureFailed(s: CameraCaptureSession) {
-                listener.onCameraProblem("configuration failed", recoverable = true)
-                retryLater()
-            }
-        }
         try {
-            if (Build.VERSION.SDK_INT >= 28) {
-                d.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, listOf(OutputConfiguration(surface)), executor, callback))
-            } else {
-                @Suppress("DEPRECATION") // the only way before Android 9
-                d.createCaptureSession(listOf(surface), callback, handler)
-            }
+            val config = SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR,
+                listOf(OutputConfiguration(surface)),
+                executor,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(s: CameraCaptureSession) {
+                        if (closed || device !== d) {
+                            s.close()
+                            return
+                        }
+                        session = s
+                        if (applyRequest()) listener.onCameraRunning()
+                    }
+
+                    override fun onConfigureFailed(s: CameraCaptureSession) {
+                        listener.onCameraProblem("configuration failed", recoverable = true)
+                        retryLater()
+                    }
+                },
+            )
+            d.createCaptureSession(config)
         } catch (e: Exception) {
             logger.w("createCaptureSession failed", e)
             listener.onCameraProblem("session", recoverable = true)
@@ -195,24 +192,14 @@ class CameraSource(
     private fun applyZoom(b: CaptureRequest.Builder) {
         val ratio = zoomRatio
         if (ratio <= 1f && camera.zoomMax <= 1f) return // no zoom support: leave the request untouched
-        if (Build.VERSION.SDK_INT >= 30) {
-            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, ratio)
-            return
-        }
-        val active = camera.activeArray ?: return
-        if (ratio <= 1f) return
-        val w = (active.width() / ratio).toInt()
-        val h = (active.height() / ratio).toInt()
-        val left = active.left + (active.width() - w) / 2
-        val top = active.top + (active.height() - h) / 2
-        b.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + w, top + h))
+        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, ratio)
     }
 
     private fun retryLater() {
         if (closed) return
         val delay = retryDelayMs
         retryDelayMs = (retryDelayMs * 2).coerceAtMost(10_000L)
-        HandlerCompat.postDelayed(handler, { openDevice() }, RETRY_TOKEN, delay)
+        handler.postDelayed({ openDevice() }, RETRY_TOKEN, delay)
     }
 
     /** Re-opens the camera as soon as the other app releases it. */
@@ -224,11 +211,11 @@ class CameraSource(
                 manager.unregisterAvailabilityCallback(this)
                 availability = null
                 // Give the other app a moment to fully let go before reopening.
-                HandlerCompat.postDelayed(handler, { openDevice() }, RETRY_TOKEN, 700)
+                handler.postDelayed({ openDevice() }, RETRY_TOKEN, 700)
             }
         }
         availability = callback
-        if (Build.VERSION.SDK_INT >= 28) manager.registerAvailabilityCallback(executor, callback) else manager.registerAvailabilityCallback(callback, handler)
+        manager.registerAvailabilityCallback(executor, callback)
     }
 
     private companion object {
