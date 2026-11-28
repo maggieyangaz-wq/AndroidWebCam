@@ -10,6 +10,7 @@ import android.view.WindowManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
+import app.androidwebcam.core.http.WebSocket
 import app.androidwebcam.core.tls.ServerIdentity
 import app.androidwebcam.service.AudioState
 import app.androidwebcam.service.Phase
@@ -140,7 +141,13 @@ class StreamingDeviceTest {
                 var latestPicture = 0L // timestamp of the newest picture when the newest sound arrived
                 var newestPicture = 0L
                 val deadline = SystemClock.uptimeMillis() + t(60_000)
+                var lastPing = SystemClock.uptimeMillis()
                 while ((config == null || keyframe == null || audioConfig == null || sound.size < 20) && SystemClock.uptimeMillis() < deadline) {
+                    // Like the viewer page: a ping every few seconds (the phone ends silent connections).
+                    if (SystemClock.uptimeMillis() - lastPing > 5_000) {
+                        c.sendWsText("{\"type\":\"ping\"}")
+                        lastPing = SystemClock.uptimeMillis()
+                    }
                     val (opcode, payload) = c.readWsFrame()
                     if (opcode == 1 && String(payload).contains("\"type\":\"config\"")) config = String(payload)
                     if (opcode == 1 && String(payload).contains("\"type\":\"audio-config\"")) audioConfig = String(payload)
@@ -624,6 +631,11 @@ class StreamingDeviceTest {
                 read += r
             }
             return buf
+        }
+
+        fun sendWsText(text: String) {
+            WebSocket.writeMaskedFrame(output, WebSocket.OP_TEXT, text.toByteArray(), SecureRandom())
+            output.flush()
         }
 
         fun readWsFrame(): Pair<Int, ByteArray> {
