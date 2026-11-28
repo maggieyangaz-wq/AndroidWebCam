@@ -1,6 +1,8 @@
 package app.androidwebcam.service
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Handler
@@ -21,6 +23,7 @@ import app.androidwebcam.core.cloud.RelayClient
 import app.androidwebcam.core.server.WebCamServer
 import app.androidwebcam.core.stream.StreamHub
 import app.androidwebcam.core.tls.IdentityKeyManager
+import app.androidwebcam.encoder.AudioEncoder
 import app.androidwebcam.encoder.VideoPipeline
 import app.androidwebcam.net.LanNetworkMonitor
 import app.androidwebcam.security.AiKeyStore
@@ -30,6 +33,8 @@ import app.androidwebcam.security.TlsIdentityStore
 import java.net.BindException
 import java.net.InetAddress
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 
 /**
  * One streaming session: network policy, TLS identity, access control, HTTPS server and
@@ -57,6 +62,7 @@ class StreamSession(
     private var access: AccessControl? = null
     @Volatile private var server: WebCamServer? = null
     @Volatile private var pipeline: VideoPipeline? = null
+    @Volatile private var hub: StreamHub? = null
     private var orientationListener: OrientationEventListener? = null
     @Volatile private var stopped = false
     /** LAN addresses viewers could reach this phone at (see [onEndpointsChanged]). */
@@ -68,8 +74,21 @@ class StreamSession(
         relay?.let { client -> Thread({ client.agentsChanged() }, "awc-relay-agents").apply { isDaemon = true }.start() }
     }
 
+    /** Sound for live viewers: turned on in the settings and the microphone allowed. */
+    private val audioAllowed = settings.audio &&
+        context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    private val audioControl = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "awc-audio-control").apply { isDaemon = true } }
+    private var audio: AudioEncoder? = null // audioControl thread only
+    private var audioGeneration = 0
+    private var audioWanted = false
+
     fun start() {
-        StreamController.update { StreamState(phase = Phase.STARTING, port = settings.port) }
+        val audioState = when {
+            !settings.audio -> AudioState.OFF
+            !audioAllowed -> AudioState.NO_PERMISSION
+            else -> AudioState.STANDBY
+        }
+        StreamController.update { StreamState(phase = Phase.STARTING, port = settings.port, audio = audioState) }
         worker.execute { startInternal() }
     }
 
@@ -91,6 +110,7 @@ class StreamSession(
             })
             aiKeys = keys
             val hub = StreamHub(this)
+            this.hub = hub
 
             val srv = WebCamServer(
                 WebCamServer.Options(port = settings.port, appVersion = BuildConfig.VERSION_NAME),
@@ -148,6 +168,7 @@ class StreamSession(
             // Viewers that connected while the pipeline was being created.
             p.setVideoDemand(hub.videoViewers > 0)
             p.setMjpegDemand(hub.mjpegViewers > 0)
+            setAudioDemand(hub.videoViewers > 0)
             val natural = p.naturalSize
 
             StreamController.update {
@@ -214,7 +235,10 @@ class StreamSession(
 
     // StreamHub.Listener — called from server threads.
     override fun onKeyframeNeeded() { pipeline?.requestKeyframe() }
-    override fun onVideoDemandChanged(active: Boolean) { pipeline?.setVideoDemand(active) }
+    override fun onVideoDemandChanged(active: Boolean) {
+        pipeline?.setVideoDemand(active)
+        setAudioDemand(active)
+    }
     override fun onMjpegDemandChanged(active: Boolean) { pipeline?.setMjpegDemand(active) }
 
     private fun startOrientationTracking() {
@@ -367,6 +391,8 @@ class StreamSession(
         orientationListener = null
         network?.stop()
         cloudAgents.removeListener(onCloudAgentsChanged)
+        setAudioDemand(false)
+        audioControl.shutdown()
         worker.execute {
             try { relay?.stop() } catch (_: Exception) {}
             relay = null
@@ -377,6 +403,76 @@ class StreamSession(
             pipeline = null
         }
         worker.shutdown()
+    }
+
+    // ---------------------------------------------------------------- sound
+
+    /**
+     * The microphone runs only while someone watches the live video (H.264 viewers in the network).
+     * Single pictures (MJPEG, AI agents, the cloud relay) never start it and never get sound.
+     */
+    private fun setAudioDemand(active: Boolean) {
+        if (!audioAllowed) return
+        try {
+            audioControl.execute {
+                audioWanted = active && !stopped
+                if (audioWanted) startAudio() else stopAudio()
+            }
+        } catch (_: RejectedExecutionException) {
+            // session is shutting down
+        }
+    }
+
+    /** audioControl thread only. */
+    private fun startAudio() {
+        if (audio != null || !audioWanted) return
+        val h = hub ?: return
+        val clock = pipeline?.clock ?: return
+        val encoder = AudioEncoder(h, ++audioGeneration, clock, logger) { failed ->
+            try {
+                audioControl.execute { if (audio === failed) onAudioFailed() }
+            } catch (_: RejectedExecutionException) {
+            }
+        }
+        try {
+            encoder.start()
+        } catch (e: Exception) {
+            logger.w("microphone unavailable", e)
+            onAudioFailed()
+            return
+        }
+        audio = encoder
+        setAudioState(AudioState.LIVE)
+    }
+
+    /** audioControl thread only. */
+    private fun stopAudio() {
+        audio?.stop()
+        audio = null
+        hub?.publishAudioConfig(null)
+        setAudioState(AudioState.STANDBY)
+    }
+
+    /** audioControl thread only: picture without sound for now, another try in a few seconds. */
+    private fun onAudioFailed() {
+        audio?.stop()
+        audio = null
+        hub?.publishAudioConfig(null)
+        setAudioState(AudioState.UNAVAILABLE)
+        try {
+            audioControl.schedule({ startAudio() }, AUDIO_RETRY_MS, TimeUnit.MILLISECONDS)
+        } catch (_: RejectedExecutionException) {
+        }
+    }
+
+    private fun setAudioState(state: AudioState) {
+        var changed = false
+        StreamController.update {
+            if (it.phase != Phase.RUNNING && it.phase != Phase.STARTING || it.audio == state || stopped) return@update it
+            changed = true
+            it.copy(audio = state)
+        }
+        if (changed) main.post { if (!stopped) host.onViewerCountChanged(server?.currentViewers()?.size ?: 0, primaryUrl()) }
     }
 
     // ---------------------------------------------------------------- cloud relay
@@ -432,5 +528,6 @@ class StreamSession(
 
     private companion object {
         const val PAIRING_REFRESH_MS = 4 * 60_000L
+        const val AUDIO_RETRY_MS = 5_000L
     }
 }

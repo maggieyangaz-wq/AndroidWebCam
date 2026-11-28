@@ -52,7 +52,7 @@
     <string name="battery_button">允许</string>
 
     <string name="section_privacy">安全与隐私</string>
-    <string name="privacy_points">• 只传画面：从不使用麦克风，手机不录像、不保存任何内容（观看页面的截图和录像只保存在观看设备上）。\n• 仅限局域网（Wi-Fi、热点、USB 网络共享），拒绝来自移动数据或 VPN 的连接。没有云端、没有账号、没有统计、没有广告。\n• TLS 1.3 加密，每次推流都更换访问码，登录有频率限制，会话绑定观看者 IP。\n• 后置摄像头画面永不镜像。\n• 禁止截屏和录屏本应用。</string>
+    <string name="privacy_points">• 声音只给局域网里的实时观看者：只在有人观看实时画面时才使用麦克风（设置里的“声音”，可以关闭）；AI 和云端中转站永远拿不到声音。手机不录像、不保存任何内容（观看页面的截图和录像只保存在观看设备上）。\n• 仅限局域网（Wi-Fi、热点、USB 网络共享），拒绝来自移动数据或 VPN 的连接。没有云端、没有账号、没有统计、没有广告。\n• TLS 1.3 加密，每次推流都更换访问码，登录有频率限制，会话绑定观看者 IP。\n• 后置摄像头画面永不镜像。\n• 禁止截屏和录屏本应用。</string>
 
     <string name="error_camera_permission">需要相机权限才能推流。</string>
     <string name="error_port_in_use">端口 %1$d 已被占用，请在设置中更换端口。</string>
@@ -121,6 +121,14 @@
     <string name="action_revoke">撤销</string>
     <string name="toast_copied">已复制</string>
     <string name="notif_cloud_on">云端 AI 访问已开启</string>
+    <string name="notif_microphone_on">麦克风使用中</string>
+    <string name="audio_label">声音（麦克风）</string>
+    <string name="audio_desc">开启后，局域网里的观看页能听到手机周围的声音，录像也带声音。只在有人观看实时画面时才使用麦克风；AI 只取单张图片，拿不到声音，声音也不会经过云端中转站。</string>
+    <string name="audio_status_off">声音：已关闭（只传画面）</string>
+    <string name="audio_status_no_permission">声音：没有麦克风权限，只传画面。可以在系统设置里允许，或在设置里关闭声音。</string>
+    <string name="audio_status_standby">声音：已开启（有人观看实时画面时才使用麦克风）</string>
+    <string name="audio_status_live">麦克风使用中：观看者能听到声音</string>
+    <string name="audio_status_unavailable">声音：麦克风暂时用不了（比如正在通话），先只传画面，稍后自动重试。</string>
     <string name="section_keep_alive">保持推流不中断</string>
     <string name="keep_awake_label">推流时保持亮屏（1 分钟无操作自动黑屏）</string>
     <string name="keep_awake_desc">推荐开启。一加/OxygenOS 等系统会在熄屏较久后结束后台应用。开启后屏幕保持常亮但全黑、亮度最低，推流不会被系统结束；轻点两下即可返回。推流时请不要按电源键锁屏。注意：开启期间手机不会自动锁屏，请把手机放在可信的地方。</string>

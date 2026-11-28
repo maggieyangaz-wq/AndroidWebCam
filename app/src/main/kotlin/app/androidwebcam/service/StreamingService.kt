@@ -34,13 +34,14 @@ class StreamingService : Service(), StreamSession.Host {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                if (!enterForeground()) {
+                val settings = SettingsStore(this).load()
+                if (!enterForeground(settings.audio)) {
                     stopSelf()
                     return START_NOT_STICKY
                 }
                 if (session == null) {
                     acquireLocks()
-                    session = StreamSession(this, SettingsStore(this).load(), this).also { it.start() }
+                    session = StreamSession(this, settings, this).also { it.start() }
                 }
             }
             else -> shutdown() // ACTION_STOP, or an unexpected restart
@@ -48,14 +49,18 @@ class StreamingService : Service(), StreamSession.Host {
         return START_NOT_STICKY
     }
 
-    private fun enterForeground(): Boolean {
+    private fun enterForeground(audio: Boolean): Boolean {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             StreamController.update { StreamState(phase = Phase.ERROR, error = ErrorKind.CAMERA_PERMISSION) }
             return false
         }
+        // The microphone type only with sound turned on and allowed (the session checks the same).
+        val microphone = audio && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
+            (if (microphone) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
         return try {
             val notification = notifications.streaming(0, null)
-            startForeground(Notifications.ID_STREAMING, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+            startForeground(Notifications.ID_STREAMING, notification, type)
             true
         } catch (e: Exception) {
             AndroidLogger.e("startForeground failed", e)
@@ -115,8 +120,9 @@ class StreamingService : Service(), StreamSession.Host {
     // StreamSession.Host
     override fun onViewerCountChanged(viewers: Int, url: String?) {
         if (session != null) {
-            val cloud = StreamController.state.value.cloudStatus == app.androidwebcam.core.cloud.RelayClient.Status.CONNECTED
-            notifications.update(Notifications.ID_STREAMING, notifications.streaming(viewers, url, cloud))
+            val state = StreamController.state.value
+            val cloud = state.cloudStatus == app.androidwebcam.core.cloud.RelayClient.Status.CONNECTED
+            notifications.update(Notifications.ID_STREAMING, notifications.streaming(viewers, url, cloud, state.audio == AudioState.LIVE))
         }
     }
 

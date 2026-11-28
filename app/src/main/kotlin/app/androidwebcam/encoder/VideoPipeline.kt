@@ -1,6 +1,7 @@
 package app.androidwebcam.encoder
 
 import android.content.Context
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.util.Size
 import android.view.Surface
@@ -30,7 +31,9 @@ class VideoPipeline(
         fun onEncoderProblem(reason: String)
     }
 
-    private val gl = GlRenderer(logger)
+    /** Clock of the frame timestamps; the sound uses it too. */
+    val clock = MediaClock()
+    private val gl = GlRenderer(logger, clock)
     private var cameraSource: CameraSource? = null
     @Volatile private var encoder: H264Encoder? = null
     private var mjpeg: MjpegEncoder? = null
@@ -46,6 +49,8 @@ class VideoPipeline(
     fun start(initialRotation: Int) {
         val manager = context.getSystemService(CameraManager::class.java)
         val chars = manager.getCameraCharacteristics(camera.id)
+        clock.bootTime = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+            CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
         capture = BackCameras.chooseCaptureSize(chars, settings.quality, settings.fps)
         natural = Orientation.naturalContentSize(capture.width, capture.height, camera.sensorOrientation)
         rotation = Orientation.normalize(initialRotation)

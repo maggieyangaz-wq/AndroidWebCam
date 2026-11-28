@@ -65,3 +65,4 @@ body.immersive #toolbar { display: none; }
   #toolbar button { padding: 6px 7px; }
   #toolbar.recording .badge { display: none; }
 }
+#toolbar #btn-sound.muted { opacity: .75; }

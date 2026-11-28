@@ -11,6 +11,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import app.androidwebcam.core.tls.ServerIdentity
+import app.androidwebcam.service.AudioState
 import app.androidwebcam.service.Phase
 import app.androidwebcam.service.StreamController
 import app.androidwebcam.service.StreamState
@@ -46,9 +47,9 @@ import javax.net.ssl.X509TrustManager
 class StreamingDeviceTest {
     @get:Rule
     val permissions: GrantPermissionRule = if (Build.VERSION.SDK_INT >= 33) {
-        GrantPermissionRule.grant(Manifest.permission.CAMERA, Manifest.permission.POST_NOTIFICATIONS)
+        GrantPermissionRule.grant(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
     } else {
-        GrantPermissionRule.grant(Manifest.permission.CAMERA)
+        GrantPermissionRule.grant(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
     }
 
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -120,7 +121,11 @@ class StreamingDeviceTest {
                 ok.header("set-cookie")!!.substringBefore(';')
             }
 
-            // H.264 over WebSocket: decoder config + a keyframe that Android's own decoder accepts.
+            // The microphone stays off until someone watches the live video.
+            assertEquals(AudioState.STANDBY, StreamController.state.value.audio)
+
+            // H.264 over WebSocket: decoder config + a keyframe that Android's own decoder accepts,
+            // and the phone's sound (AAC) on the same clock, which Android's own decoder accepts too.
             connect(tls, host, state.port).use { c ->
                 c.send(
                     "GET /ws HTTP/1.1\r\nHost: $authority\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
@@ -130,14 +135,38 @@ class StreamingDeviceTest {
                 assertEquals(101, c.readHead().status)
                 var config: String? = null
                 var keyframe: ByteArray? = null
+                var audioConfig: String? = null
+                val sound = ArrayList<ByteArray>()
+                var latestPicture = 0L // timestamp of the newest picture when the newest sound arrived
+                var newestPicture = 0L
                 val deadline = SystemClock.uptimeMillis() + t(60_000)
-                while ((config == null || keyframe == null) && SystemClock.uptimeMillis() < deadline) {
+                while ((config == null || keyframe == null || audioConfig == null || sound.size < 20) && SystemClock.uptimeMillis() < deadline) {
                     val (opcode, payload) = c.readWsFrame()
-                    if (opcode == 1) config = String(payload)
-                    if (opcode == 2 && payload[1].toInt() and 1 == 1 && config != null) keyframe = payload
+                    if (opcode == 1 && String(payload).contains("\"type\":\"config\"")) config = String(payload)
+                    if (opcode == 1 && String(payload).contains("\"type\":\"audio-config\"")) audioConfig = String(payload)
+                    if (opcode == 2 && payload[0].toInt() == 1 && payload[1].toInt() and 1 == 1 && config != null && keyframe == null) keyframe = payload
+                    if (opcode == 2 && payload[0].toInt() == 1) newestPicture = timestampOf(payload)
+                    if (opcode == 2 && payload[0].toInt() == 2 && audioConfig != null) {
+                        sound.add(payload)
+                        latestPicture = newestPicture
+                    }
                 }
                 assertTrue("no decoder config received", config != null)
                 assertTrue("no keyframe received", keyframe != null)
+                assertTrue("no sound configuration received", audioConfig != null)
+                assertTrue("no sound received (${sound.size} frames)", sound.size >= 20)
+                assertEquals("microphone in use while someone watches", AudioState.LIVE, StreamController.state.value.audio)
+                log("sound: $audioConfig, ${sound.size} frames")
+                assertTrue(audioConfig!!.contains("\"codec\":\"mp4a.40.2\"") && audioConfig.contains("\"channels\":1"))
+                val rate = Regex("\"sampleRate\":(\\d+)").find(audioConfig)!!.groupValues[1].toInt()
+                assertTrue("sample rate $rate", rate == 48_000 || rate == 44_100)
+                val asc = Base64.getDecoder().decode(Regex("\"description\":\"([^\"]+)\"").find(audioConfig)!!.groupValues[1])
+                val soundTime = timestampOf(sound.last())
+                // The picture's clock and unit, not another time base. (Loose: a software-emulated phone encodes
+                // far behind real time; the exact sync is checked in recordings by the browser test.)
+                assertTrue("sound and picture on the same clock ($soundTime / $latestPicture µs)", kotlin.math.abs(soundTime - latestPicture) < 120_000_000)
+                for (i in 1 until sound.size) assertTrue("sound timestamps increase", timestampOf(sound[i]) > timestampOf(sound[i - 1]))
+                assertTrue("Android decoder must accept the sound", decodesAac(asc, rate, sound.map { it.copyOfRange(10, it.size) }))
                 log("config: $config, keyframe ${keyframe!!.size} bytes")
                 val width = Regex("\"width\":(\\d+)").find(config!!)!!.groupValues[1].toInt()
                 val height = Regex("\"height\":(\\d+)").find(config)!!.groupValues[1].toInt()
@@ -146,6 +175,8 @@ class StreamingDeviceTest {
                 val description = Base64.getDecoder().decode(Regex("\"description\":\"([^\"]+)\"").find(config)!!.groupValues[1])
                 assertTrue("Android decoder must accept the stream", decodesKeyframe(description, keyframe.copyOfRange(10, keyframe.size), width, height))
             }
+            // The viewer left: the microphone is off again.
+            waitUntil(t(15_000), "microphone off without live viewers") { StreamController.state.value.audio == AudioState.STANDBY }
 
             // MJPEG compatibility stream: a real JPEG in the same (portrait) orientation.
             connect(tls, host, state.port).use { c ->
@@ -197,6 +228,7 @@ class StreamingDeviceTest {
                 assertTrue(StreamController.state.value.aiKeys.any { it.address == host })
                 StreamController.revokeAiKeys()
                 assertTrue(StreamController.state.value.aiKeys.isEmpty())
+                assertEquals("single pictures never use the microphone", AudioState.STANDBY, StreamController.state.value.audio)
                 assertEquals(401, c.request("GET", "/api/snapshot", authority, mapOf("Authorization" to "Bearer $key")).status)
                 log("AI key: picture ${picture.width}x${picture.height}, revoked")
             }
@@ -225,7 +257,8 @@ class StreamingDeviceTest {
      */
     @Test
     fun stopWhileViewersWatchDoesNotCrash() {
-        SettingsStore(context).save(StreamSettings(quality = Quality.P720, fps = 15, orientation = 0, port = 8443))
+        // Also: with sound turned off, a live viewer gets the picture only and the microphone stays off.
+        SettingsStore(context).save(StreamSettings(quality = Quality.P720, fps = 15, orientation = 0, port = 8443, audio = false))
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val main = launchMainActivity(t(60_000))
         val workers = ArrayList<Thread>()
@@ -252,7 +285,20 @@ class StreamingDeviceTest {
             mjpeg.send("GET /mjpeg HTTP/1.1\r\nHost: $authority\r\nCookie: $cookie\r\n\r\n")
             assertEquals(200, mjpeg.readHead().status)
             // Keep both viewers reading, and keep taking single pictures, until the server goes away.
-            workers += Thread { try { while (true) ws.readWsFrame() } catch (_: Throwable) {} }
+            val texts = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val pictures = java.util.concurrent.atomic.AtomicInteger()
+            val sounds = java.util.concurrent.atomic.AtomicInteger()
+            workers += Thread {
+                try {
+                    while (true) {
+                        val (opcode, payload) = ws.readWsFrame()
+                        if (opcode == 1) texts.add(String(payload))
+                        if (opcode == 2 && payload[0].toInt() == 1) pictures.incrementAndGet()
+                        if (opcode == 2 && payload[0].toInt() == 2) sounds.incrementAndGet()
+                    }
+                } catch (_: Throwable) {
+                }
+            }
             workers += Thread { try { while (true) mjpeg.readLine() } catch (_: Throwable) {} }
             workers += Thread {
                 try {
@@ -266,6 +312,9 @@ class StreamingDeviceTest {
             workers.forEach { it.isDaemon = true; it.start() }
             waitFor(t(30_000)) { StreamController.state.value.takeIf { it.viewers.size >= 2 } }
             Thread.sleep(t(3_000))
+            waitUntil(t(30_000), "live picture") { pictures.get() > 0 }
+            assertEquals("sound turned off: microphone unused", AudioState.OFF, StreamController.state.value.audio)
+            assertTrue("sound turned off: no sound sent", sounds.get() == 0 && texts.none { it.contains("audio-config") })
             log("stopping with ${StreamController.state.value.viewers.size} viewers")
 
             instrumentation.runOnMainSync { StreamingService.stop(main) } // what the Stop button does
@@ -419,6 +468,54 @@ class StreamingDeviceTest {
         socket.startHandshake()
         assertEquals("TLSv1.3", socket.session.protocol)
         return Client(socket)
+    }
+
+    /** The phone timestamp (µs) of a picture or sound frame (bytes 2..9 of its header). */
+    private fun timestampOf(frame: ByteArray): Long {
+        var ts = 0L
+        for (i in 2 until 10) ts = (ts shl 8) or (frame[i].toLong() and 0xFF)
+        return ts
+    }
+
+    /** Android's own AAC decoder turns the phone's sound frames into sound. */
+    private fun decodesAac(asc: ByteArray, rate: Int, frames: List<ByteArray>): Boolean {
+        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, 1).apply {
+            setByteBuffer("csd-0", ByteBuffer.wrap(asc))
+        }
+        val decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+        try {
+            decoder.configure(format, null, null, 0)
+            decoder.start()
+            val info = MediaCodec.BufferInfo()
+            var decodedBytes = 0
+            var next = 0
+            val deadline = SystemClock.uptimeMillis() + t(20_000)
+            while (SystemClock.uptimeMillis() < deadline) {
+                if (next <= frames.size) {
+                    val inIndex = decoder.dequeueInputBuffer(10_000)
+                    if (inIndex >= 0) {
+                        if (next < frames.size) {
+                            decoder.getInputBuffer(inIndex)!!.put(frames[next])
+                            decoder.queueInputBuffer(inIndex, 0, frames[next].size, next * 21_333L, 0)
+                        } else {
+                            decoder.queueInputBuffer(inIndex, 0, 0, next * 21_333L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        }
+                        next++
+                    }
+                }
+                val out = decoder.dequeueOutputBuffer(info, 10_000)
+                if (out >= 0) {
+                    decodedBytes += info.size
+                    decoder.releaseOutputBuffer(out, false)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+                }
+            }
+            log("sound decoded: $decodedBytes bytes of PCM from ${frames.size} AAC frames")
+            return decodedBytes >= (frames.size - 3) * 1024 * 2
+        } finally {
+            try { decoder.stop() } catch (_: Exception) {}
+            decoder.release()
+        }
     }
 
     private fun decodesKeyframe(avcC: ByteArray, avcc: ByteArray, width: Int, height: Int): Boolean {

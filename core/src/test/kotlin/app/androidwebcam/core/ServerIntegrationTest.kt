@@ -3,6 +3,8 @@ package app.androidwebcam.core
 import app.androidwebcam.core.auth.AccessControl
 import app.androidwebcam.core.http.WebSocket
 import app.androidwebcam.core.server.WebCamServer
+import app.androidwebcam.core.stream.AudioConfig
+import app.androidwebcam.core.stream.AudioFrame
 import app.androidwebcam.core.stream.EncodedFrame
 import app.androidwebcam.core.stream.StreamHub
 import app.androidwebcam.core.stream.VideoConfig
@@ -174,6 +176,24 @@ class ServerIntegrationTest {
             for (i in 2 until 10) ts = (ts shl 8) or (data[i].toLong() and 0xFF)
             assertEquals(0x0102030405L, ts)
             assertEquals(1, server.currentViewers().size)
+
+            // Sound: its configuration as text, then raw AAC frames with type 2 and the same clock.
+            hub.publishAudioConfig(AudioConfig("mp4a.40.2", 48000, 1, byteArrayOf(0x11, 0x88.toByte()), generation = 3))
+            val audioConfig = String(readServerFrame(c).second)
+            assertTrue(audioConfig, audioConfig.contains("\"type\":\"audio-config\"") && audioConfig.contains("\"codec\":\"mp4a.40.2\""))
+            assertTrue(audioConfig.contains("\"sampleRate\":48000") && audioConfig.contains("\"channels\":1"))
+            assertTrue(audioConfig.contains(Base64.getEncoder().encodeToString(byteArrayOf(0x11, 0x88.toByte()))))
+            hub.publishAudio(AudioFrame(byteArrayOf(5, 6), 0x0102030999L, generation = 3))
+            val sound = readServerFrame(c)
+            assertEquals(WebSocket.OP_BINARY, sound.first)
+            assertEquals(12, sound.second.size)
+            assertEquals(2, sound.second[0].toInt())
+            assertEquals(0, sound.second[1].toInt())
+            ts = 0L
+            for (i in 2 until 10) ts = (ts shl 8) or (sound.second[i].toLong() and 0xFF)
+            assertEquals(0x0102030999L, ts)
+            hub.publishAudioConfig(null)
+            assertEquals("{\"type\":\"audio-off\"}", String(readServerFrame(c).second))
         }
     }
 
