@@ -460,7 +460,9 @@
     $('btn-record').hidden = false;
     $('mjpeg').hidden = true;
     $('canvas').hidden = false;
-    ctx = $('canvas').getContext('2d', { alpha: false, desynchronized: true });
+    // Not "desynchronized": that low-latency mode draws straight into the buffer the screen is
+    // showing (Chrome on Android), so a picture still being drawn flashes up as a band of specks.
+    ctx = $('canvas').getContext('2d', { alpha: false });
     connectWebSocket();
   }
 
