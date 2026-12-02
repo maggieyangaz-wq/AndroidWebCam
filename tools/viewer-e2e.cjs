@@ -86,6 +86,18 @@ function silenceHook() {
   };
 }
 
+/**
+ * Records the drawing attributes the page asks for on the live picture's canvas (its first
+ * getContext call) in window.__awcCanvasAttributes.
+ */
+function watchCanvasContext() {
+  const getContext = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (type, attributes) {
+    if (this.id === 'canvas' && !window.__awcCanvasAttributes) window.__awcCanvasAttributes = { type, ...(attributes || {}) };
+    return getContext.call(this, type, attributes);
+  };
+}
+
 /** What ffprobe finds in a recorded video file; every frame is decoded (errors are reported on stderr). */
 function inspectVideo(file) {
   const info = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries',
@@ -155,6 +167,7 @@ async function record(page, ms) {
     // 1) Access code login (Chinese UI), preferred H.264/WebCodecs path.
     {
       const { context, page, problems } = await newPage(browser, { locale: 'zh-CN' });
+      await context.addInitScript(watchCanvasContext);
       await page.goto(base + '/');
       await page.waitForSelector('#login:not([hidden])');
       check('login form shown before authentication', true);
@@ -177,6 +190,17 @@ async function record(page, ms) {
       const mode = await waitForPicture(page);
       check('live picture rendered', !!mode, 'mode=' + mode);
       if (env.h264) check('H.264 decoded via WebCodecs when supported', mode === 'h264', mode);
+      // Low-latency ("desynchronized") canvases draw into the buffer on screen (Chrome on Android):
+      // pictures still being drawn flashed up as bands of specks. Only finished pictures are shown.
+      const drawing = await page.evaluate(() => ({
+        requested: window.__awcCanvasAttributes || null,
+        actual: document.getElementById('canvas').getContext('2d').getContextAttributes(),
+      }));
+      if (mode === 'h264') {
+        check('live picture: only finished pictures shown (no low-latency front-buffer canvas)',
+          drawing.requested && drawing.requested.type === '2d' && !drawing.requested.desynchronized && !drawing.actual.desynchronized,
+          JSON.stringify(drawing));
+      }
       await page.waitForTimeout(2000);
       await page.screenshot({ path: `${outDir}/viewer-${mode}.png` });
       check('stats visible', (await page.textContent('#stats')).length > 0, await page.textContent('#stats'));
