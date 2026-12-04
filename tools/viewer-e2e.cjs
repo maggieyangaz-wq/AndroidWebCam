@@ -152,6 +152,22 @@ function countSound() {
   };
 }
 
+/** What the viewer shows of the phone's battery. */
+async function batteryShown(page) {
+  return page.evaluate(() => {
+    const el = document.getElementById('battery');
+    return {
+      visible: !el.hidden && el.getBoundingClientRect().width > 0,
+      text: document.getElementById('battery-text').textContent,
+      fill: document.getElementById('battery-fill').style.width,
+      title: el.title,
+      low: el.classList.contains('low'),
+      charging: el.classList.contains('charging'),
+      inStage: document.getElementById('stage').contains(el),
+    };
+  });
+}
+
 /** Starts a recording, records for ms, and returns the saved file (the stop button saves it). */
 async function record(page, ms) {
   await page.click('#btn-record');
@@ -201,6 +217,11 @@ async function record(page, ms) {
           drawing.requested && drawing.requested.type === '2d' && !drawing.requested.desynchronized && !drawing.actual.desynchronized,
           JSON.stringify(drawing));
       }
+      await page.waitForSelector('#battery:not([hidden])', { timeout: 10000 }).catch(() => {});
+      const battery = await batteryShown(page);
+      check("the phone's battery shown on the picture (stays in fullscreen)",
+        battery.visible && battery.text === '手机电量 76%' && battery.fill === '76%' && battery.title === '推流手机的电量：76%' &&
+        !battery.low && !battery.charging && battery.inStage, JSON.stringify(battery));
       await page.waitForTimeout(2000);
       await page.screenshot({ path: `${outDir}/viewer-${mode}.png` });
       check('stats visible', (await page.textContent('#stats')).length > 0, await page.textContent('#stats'));
@@ -236,6 +257,9 @@ async function record(page, ms) {
       const mode = await waitForPicture(page);
       check('MJPEG fallback renders', mode === 'mjpeg', 'mode=' + mode);
       check('MJPEG: no sound (no sound button)', await page.isHidden('#btn-sound'));
+      await page.waitForSelector('#battery:not([hidden])', { timeout: 10000 }).catch(() => {});
+      const battery = await batteryShown(page);
+      check("MJPEG: the phone's battery shown (from the status requests)", battery.visible && battery.text === 'Phone battery 76%', JSON.stringify(battery));
       await page.waitForTimeout(1000);
       await page.screenshot({ path: `${outDir}/viewer-mjpeg-fallback.png` });
       check('no CSP violations in MJPEG mode', problems.length === 0, problems.join(' | '));
@@ -317,6 +341,16 @@ async function record(page, ms) {
       check('signal test: live H.264 picture', (await waitForPicture(page)) === 'h264');
       await page.waitForTimeout(3000);
       check('connected phone keeps the viewer live (answers pings)', await page.isVisible('#viewer'));
+      // The phone reports changes of its battery: low (red), then charging (green, ⚡).
+      await page.evaluate(() => window.__awcInject('{"type":"battery","percent":12,"charging":false}'));
+      let battery = await batteryShown(page);
+      check('battery low: shown in red', battery.visible && battery.text === '手机电量 12%' && battery.low && !battery.charging, JSON.stringify(battery));
+      await page.evaluate(() => window.__awcInject('{"type":"battery","percent":100,"charging":true}'));
+      battery = await batteryShown(page);
+      check('battery charging: ⚡ and "charging"', battery.visible && battery.text === '手机电量 100% ⚡' && battery.charging && !battery.low &&
+        battery.title === '推流手机的电量：100%，正在充电', JSON.stringify(battery));
+      await page.evaluate(() => window.__awcInject('{"type":"battery","percent":"x"}'));
+      check('invalid battery message: nothing shown', !(await batteryShown(page)).visible);
 
       await page.route('**/api/status', (route) => route.abort());
       await page.evaluate(() => { window.__awcDrop = 'all'; });
@@ -326,12 +360,15 @@ async function record(page, ms) {
       check('phone gone: "signal lost, reconnect" within seconds instead of the last picture',
         /信号已断开.*需要重新连接/.test(message) && Date.now() - since < 12000, `${Date.now() - since} ms: ${message}`);
       check('phone gone: the last picture is removed', (await page.isHidden('#viewer')) && (await canvasBlank(page)));
+      check('phone gone: no old battery value', await page.isHidden('#battery'));
       await page.screenshot({ path: `${outDir}/viewer-signal-lost.png` });
 
       await page.unroute('**/api/status');
       await page.evaluate(() => { window.__awcDrop = ''; });
       await page.waitForSelector('#viewer:not([hidden])', { timeout: 15000 });
       check('session kept by the phone: the picture comes back by itself', (await waitForPicture(page)) === 'h264');
+      await page.waitForSelector('#battery:not([hidden])', { timeout: 10000 }).catch(() => {});
+      check('picture back: the battery is shown again', (await batteryShown(page)).text === '手机电量 76%');
 
       await page.route('**/api/status', (route) => route.abort());
       await page.evaluate(() => { window.__awcDrop = 'all'; });
@@ -380,6 +417,7 @@ async function record(page, ms) {
       check('MJPEG: phone gone shows "signal lost" within seconds', /Signal lost/.test(message) && Date.now() - since < 12000,
         `${Date.now() - since} ms: ${message}`);
       check('MJPEG: the last picture is removed', !(await page.getAttribute('#mjpeg', 'src')));
+      check('MJPEG: phone gone, no old battery value', await page.isHidden('#battery'));
       check('no CSP violations or script errors (MJPEG signal)', problems.length === 0, problems.join(' | '));
       await context.close();
     }
@@ -510,6 +548,13 @@ async function record(page, ms) {
         .filter((b) => { const r = b.getBoundingClientRect(); return r.width === 0 || r.left < 0 || r.right > innerWidth; }).map((b) => b.id));
       let off = await buttonsOnScreen();
       check('phone screen: all toolbar buttons visible', off.length === 0, off.join(' '));
+      await page.waitForSelector('#battery:not([hidden])', { timeout: 10000 }).catch(() => {});
+      const fits = await page.evaluate(() => {
+        const b = document.getElementById('battery').getBoundingClientRect();
+        const s = document.getElementById('stage').getBoundingClientRect();
+        return b.width > 0 && b.left >= s.left && b.right <= s.right && b.top >= s.top && b.bottom <= s.bottom;
+      });
+      check('phone screen: the battery fits on the picture', fits);
       await page.click('#btn-record');
       await page.waitForSelector('#rec-status:not([hidden])');
       off = await buttonsOnScreen();

@@ -58,6 +58,7 @@ class StreamSession(
     private val aiKeyStore = AiKeyStore(context)
     @Volatile private var aiKeys: AiKeys? = null
     private var network: LanNetworkMonitor? = null
+    private val battery = BatteryMonitor(context, logger)
     private var keyManager: IdentityKeyManager? = null
     private var access: AccessControl? = null
     @Volatile private var server: WebCamServer? = null
@@ -98,6 +99,7 @@ class StreamSession(
             network = net
             main.post { if (!stopped) net.start() }
             net.refresh()
+            main.post { if (!stopped) battery.start() }
 
             val identity = identityStore.obtain(net.endpoints.map { it.address })
             val km = IdentityKeyManager(identity)
@@ -132,6 +134,7 @@ class StreamSession(
                 },
                 logger,
                 aiKeys = keys,
+                battery = { battery.current },
             )
             // A previous session may still be releasing the port for a moment.
             var bound = false
@@ -390,6 +393,7 @@ class StreamSession(
         orientationListener?.disable()
         orientationListener = null
         network?.stop()
+        battery.stop()
         cloudAgents.removeListener(onCloudAgentsChanged)
         setAudioDemand(false)
         audioControl.shutdown()

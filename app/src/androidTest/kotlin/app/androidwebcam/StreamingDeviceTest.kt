@@ -4,6 +4,7 @@ import android.Manifest
 import android.graphics.BitmapFactory
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.BatteryManager
 import android.os.Build
 import android.os.SystemClock
 import android.view.WindowManager
@@ -137,6 +138,7 @@ class StreamingDeviceTest {
                 var config: String? = null
                 var keyframe: ByteArray? = null
                 var audioConfig: String? = null
+                var battery: String? = null
                 val sound = ArrayList<ByteArray>()
                 var latestPicture = 0L // timestamp of the newest picture when the newest sound arrived
                 var newestPicture = 0L
@@ -151,6 +153,7 @@ class StreamingDeviceTest {
                     val (opcode, payload) = c.readWsFrame()
                     if (opcode == 1 && String(payload).contains("\"type\":\"config\"")) config = String(payload)
                     if (opcode == 1 && String(payload).contains("\"type\":\"audio-config\"")) audioConfig = String(payload)
+                    if (opcode == 1 && String(payload).contains("\"type\":\"battery\"")) battery = String(payload)
                     if (opcode == 2 && payload[0].toInt() == 1 && payload[1].toInt() and 1 == 1 && config != null && keyframe == null) keyframe = payload
                     if (opcode == 2 && payload[0].toInt() == 1) newestPicture = timestampOf(payload)
                     if (opcode == 2 && payload[0].toInt() == 2 && audioConfig != null) {
@@ -161,6 +164,9 @@ class StreamingDeviceTest {
                 assertTrue("no decoder config received", config != null)
                 assertTrue("no keyframe received", keyframe != null)
                 assertTrue("no sound configuration received", audioConfig != null)
+                // The phone's battery for the viewer page, sent when the viewer connects.
+                assertTrue("battery level for the viewer: $battery", battery != null && Regex("^\\{\"type\":\"battery\",\"percent\":\\d{1,3},\"charging\":(true|false)\\}$").matches(battery!!))
+                log("battery: $battery")
                 assertTrue("no sound received (${sound.size} frames)", sound.size >= 20)
                 assertEquals("microphone in use while someone watches", AudioState.LIVE, StreamController.state.value.audio)
                 log("sound: $audioConfig, ${sound.size} frames")
@@ -218,6 +224,30 @@ class StreamingDeviceTest {
                 val pin = "sha256/" + Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(spki))
                 val status = c.request("GET", "/api/status", authority, mapOf("Cookie" to cookie))
                 assertTrue("status must offer the key pin $pin: ${status.text}", status.text.contains("\"pin\":\"$pin\""))
+
+                // The viewer page shows the phone's battery as Android reports it, also after it changes.
+                fun shownBattery() = Regex("\"battery\":(null|\\{[^}]*\\})").find(c.request("GET", "/api/status", authority, mapOf("Cookie" to cookie)).text)?.groupValues?.get(1)
+                fun waitForBattery(expected: String) {
+                    val deadline = SystemClock.uptimeMillis() + t(15_000)
+                    var shown = shownBattery()
+                    while (shown != expected && SystemClock.uptimeMillis() < deadline) {
+                        Thread.sleep(1_000) // one request a second: a connection serves at most 100
+                        shown = shownBattery()
+                    }
+                    assertEquals("battery in the viewer page", expected, shown)
+                }
+                try {
+                    shell("dumpsys battery unplug")
+                    shell("dumpsys battery set level 37")
+                    waitForBattery("{\"percent\":37,\"charging\":false}")
+                    shell("dumpsys battery set ac 1")
+                    shell("dumpsys battery set status ${BatteryManager.BATTERY_STATUS_CHARGING}")
+                    shell("dumpsys battery set level 64")
+                    waitForBattery("{\"percent\":64,\"charging\":true}")
+                    log("battery: follows Android (37 % unplugged, 64 % charging)")
+                } finally {
+                    shell("dumpsys battery reset")
+                }
                 assertEquals(200, c.request("GET", "/awc-ai.mjs", authority).status)
 
                 // AI access key for agents: created by the logged-in viewer, then a picture with only
