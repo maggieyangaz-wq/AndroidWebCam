@@ -58,6 +58,8 @@ class WebCamServer(
     private val logger: Logger = Logger.NONE,
     /** AI access keys for single pictures (persisted by the app across streaming sessions). */
     private val aiKeys: AiKeys = AiKeys(),
+    /** The phone's current battery for the viewer page (null: unknown). Called often: must be cheap. */
+    private val battery: () -> Battery? = { null },
 ) {
     data class Options(
         val port: Int,
@@ -309,6 +311,8 @@ class WebCamServer(
             // For the AI tool setup shown to logged-in viewers (both values are public).
             "fingerprint" to Json.quote(identity.fingerprintSha256),
             "pin" to Json.quote(identity.publicKeyPin),
+            // Shown in the viewer page (compatibility mode reads it here, H.264 viewers get it pushed).
+            "battery" to (currentBattery()?.json() ?: "null"),
         )
         return respond(x, HttpResponse(200).json(json))
     }
@@ -430,6 +434,7 @@ class WebCamServer(
 
         try {
             var lastAuthCheck = 0L
+            var sentBattery: Battery? = null
             while (open.get() && running.get()) {
                 val now = monotonicMillis()
                 if (now - lastAuthCheck >= 1000) {
@@ -440,6 +445,17 @@ class WebCamServer(
                             out.flush()
                         }
                         break
+                    }
+                    // The phone's battery: right after connecting, then whenever it changes.
+                    val battery = currentBattery()
+                    if (battery != null && battery != sentBattery) {
+                        sentBattery = battery
+                        synchronized(writeLock) {
+                            watchdog.guard(socket) {
+                                WebSocket.writeFrame(out, WebSocket.OP_TEXT, batteryMessage(battery).toByteArray(Charsets.UTF_8))
+                                out.flush()
+                            }
+                        }
                     }
                 }
                 val item = subscription.next(500) ?: continue
@@ -567,6 +583,13 @@ class WebCamServer(
 
     // ---------------------------------------------------------------- helpers
 
+    /** Never fails the request or the stream: a battery that cannot be read is just not shown. */
+    private fun currentBattery(): Battery? = try {
+        battery()
+    } catch (e: Exception) {
+        null
+    }
+
     private fun authenticate(x: Exchange): AccessControl.Session? =
         access.authenticate(x.request.cookie(AccessControl.SESSION_COOKIE), x.remote)
 
@@ -618,6 +641,12 @@ class WebCamServer(
         "width" to cfg.width.toString(),
         "height" to cfg.height.toString(),
         "description" to Json.quote(Base64.getEncoder().encodeToString(cfg.description)),
+    )
+
+    private fun batteryMessage(battery: Battery): String = Json.obj(
+        "type" to Json.quote("battery"),
+        "percent" to battery.percent.toString(),
+        "charging" to battery.charging.toString(),
     )
 
     private fun audioConfigMessage(cfg: AudioConfig): String = Json.obj(

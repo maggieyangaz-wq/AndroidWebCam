@@ -26,6 +26,9 @@
       soundTap: 'Tap 🔇 to hear the phone\'s sound.',
       soundUnsupported: 'This browser cannot play the phone\'s sound (recordings still include it).',
       soundCompat: 'No sound in compatibility mode (MJPEG).',
+      battery: 'Phone battery {n}%',
+      batteryTitle: 'Battery of the streaming phone: {n}%',
+      batteryCharging: 'Battery of the streaming phone: {n}%, charging',
       fullscreen: 'Fullscreen',
       logout: 'Disconnect',
       invalid: 'Wrong code. {n} attempt(s) left before a temporary lock.',
@@ -94,6 +97,9 @@
       soundTap: '点 🔇 就能听到手机的声音。',
       soundUnsupported: '这个浏览器不能播放手机的声音（录像里仍然有声音）。',
       soundCompat: '兼容模式（MJPEG）没有声音。',
+      battery: '手机电量 {n}%',
+      batteryTitle: '推流手机的电量：{n}%',
+      batteryCharging: '推流手机的电量：{n}%，正在充电',
       fullscreen: '全屏',
       logout: '断开连接',
       invalid: '访问码错误，再错 {n} 次将被暂时锁定。',
@@ -169,6 +175,7 @@
   let audioPlayable = true; // false: this browser cannot decode the sound
   let audioPlayHead = 0;
   let audioHintShown = false;
+  const BATTERY_LOW = 20; // percent: shown in red unless charging
 
   // Liveness. The phone answers every ping (H.264) or status request (MJPEG); without an answer for
   // SIGNAL_TIMEOUT_MS it is gone (Wi-Fi lost, streaming stopped, app ended): a phone that vanishes from
@@ -332,6 +339,7 @@
   function stopStreaming() {
     stopRecording(t('recordEnded'));
     stopped = true;
+    hideBattery();
     lastConfig = null;
     audioConfig = null;
     closeAudioDecoder();
@@ -413,7 +421,11 @@
       const r = await fetchStatus();
       if (stopped || mode !== 'mjpeg') return;
       if (r.status === 401) { signalLost(); return; } // the phone ended this session (new access code)
-      if (r.ok) lastHeard = Date.now();
+      if (!r.ok) return;
+      lastHeard = Date.now();
+      let info = null;
+      try { info = await r.json(); } catch (e) { /* not JSON */ }
+      if (!stopped && mode === 'mjpeg') showBattery(info && info.battery);
     } catch (e) {
       // no answer: lastHeard ages until the signal counts as lost
     } finally {
@@ -504,6 +516,7 @@
       audioConfig = null; // sent again by the next connection
       closeAudioDecoder();
       updateSoundUi();
+      hideBattery(); // sent again by the next connection
       if (stopped || mode !== 'h264') return;
       clearPicture();
       // The phone ended this session while it was watched (new access code).
@@ -548,6 +561,7 @@
     let message;
     try { message = JSON.parse(text); } catch (e) { return; }
     if (message.type === 'audio-config' || message.type === 'audio-off') { onAudioConfig(message.type === 'audio-config' ? message : null); return; }
+    if (message.type === 'battery') { showBattery(message); return; }
     if (message.type !== 'config') return;
     lastConfig = message;
     if (recording && recording.kind === 'h264') recordConfig(message);
@@ -833,6 +847,30 @@
     button.title = audioPlayable ? t(on ? 'soundOn' : 'soundOff') : t('soundUnsupported');
     button.setAttribute('aria-label', button.title);
     button.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+
+  // ------------------------------------------------------------- the phone's battery
+  //
+  // Sent by the phone when a viewer connects and whenever it changes (H.264), or read from the status
+  // requests (compatibility mode). Hidden whenever the phone is not connected, so an old value is
+  // never shown as current.
+
+  function showBattery(info) {
+    const el = $('battery');
+    if (stopped || !info || typeof info.percent !== 'number' || !(info.percent >= 0 && info.percent <= 100)) { el.hidden = true; return; }
+    const percent = Math.round(info.percent);
+    const charging = info.charging === true;
+    $('battery-fill').style.width = percent + '%';
+    $('battery-text').textContent = t('battery', percent) + (charging ? ' \u26A1' : '');
+    el.classList.toggle('charging', charging);
+    el.classList.toggle('low', !charging && percent <= BATTERY_LOW);
+    el.title = t(charging ? 'batteryCharging' : 'batteryTitle', percent);
+    el.setAttribute('aria-label', el.title);
+    el.hidden = false;
+  }
+
+  function hideBattery() {
+    $('battery').hidden = true;
   }
 
   // ------------------------------------------------------------- toolbar

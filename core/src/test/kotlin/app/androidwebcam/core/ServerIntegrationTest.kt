@@ -2,6 +2,7 @@ package app.androidwebcam.core
 
 import app.androidwebcam.core.auth.AccessControl
 import app.androidwebcam.core.http.WebSocket
+import app.androidwebcam.core.server.Battery
 import app.androidwebcam.core.server.WebCamServer
 import app.androidwebcam.core.stream.AudioConfig
 import app.androidwebcam.core.stream.AudioFrame
@@ -29,6 +30,7 @@ class ServerIntegrationTest {
     private val hub = StreamHub(object : StreamHub.Listener {})
     private val snapshots = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val aiKeys = app.androidwebcam.core.auth.AiKeys()
+    @Volatile private var battery: Battery? = null
     private lateinit var server: WebCamServer
     private lateinit var host: String
 
@@ -46,6 +48,7 @@ class ServerIntegrationTest {
                 }
             },
             aiKeys = aiKeys,
+            battery = { battery },
         )
         server.start()
         host = "127.0.0.1:${server.port}"
@@ -372,6 +375,57 @@ class ServerIntegrationTest {
             assertEquals(200, bridge.status)
             assertEquals("attachment; filename=\"awc-ai.mjs\"", bridge.header("content-disposition"))
             assertTrue(bridge.text.contains("camera_snapshot"))
+        }
+    }
+
+    @Test
+    fun viewersSeeThePhonesBattery() {
+        val cookie = connect().use { login(it) }
+        connect().use { c ->
+            // Unknown (e.g. the system did not report it yet): nothing shown.
+            assertTrue(c.request("GET", "/api/status", host, mapOf("Cookie" to cookie)).text.contains("\"battery\":null"))
+            battery = Battery(57, charging = false)
+            val status = c.request("GET", "/api/status", host, mapOf("Cookie" to cookie)).text
+            assertTrue(status, status.contains("\"battery\":{\"percent\":57,\"charging\":false}"))
+            // Only for logged-in viewers.
+            val anonymous = c.request("GET", "/api/status", host)
+            assertEquals(401, anonymous.status)
+            assertTrue(!anonymous.text.contains("percent"))
+        }
+        // Live (H.264) viewers get it pushed: at once, then only when it changes.
+        connect().use { c ->
+            c.send(
+                "GET /ws HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                    "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+                    "Origin: https://$host\r\nCookie: $cookie\r\n\r\n",
+            )
+            assertEquals(101, c.readResponse(readBody = false).status)
+            val first = readServerFrame(c)
+            assertEquals(WebSocket.OP_TEXT, first.first)
+            assertEquals("{\"type\":\"battery\",\"percent\":57,\"charging\":false}", String(first.second))
+            battery = Battery(58, charging = true)
+            assertEquals("{\"type\":\"battery\",\"percent\":58,\"charging\":true}", String(readServerFrame(c).second))
+            // Unchanged: nothing more is sent (the next message is the answer to a ping 1.5 s later).
+            Thread.sleep(1_500)
+            WebSocket.writeMaskedFrame(c.output, WebSocket.OP_TEXT, "{\"type\":\"ping\"}".toByteArray(), java.security.SecureRandom())
+            c.output.flush()
+            assertEquals("{\"type\":\"pong\"}", String(readServerFrame(c).second))
+            // A battery that cannot be read hides nothing else: the stream goes on.
+            battery = null
+            hub.publishConfig(VideoConfig("avc1.64001f", 1280, 720, byteArrayOf(1, 2, 3), generation = 1))
+            assertTrue(String(readServerFrame(c).second).contains("\"type\":\"config\""))
+        }
+    }
+
+    @Test
+    fun batteryValuesAreChecked() {
+        assertEquals("{\"percent\":100,\"charging\":true}", Battery(100, true).json())
+        for (bad in listOf(-1, 101)) {
+            try {
+                Battery(bad, false)
+                fail("percent $bad must be refused")
+            } catch (expected: IllegalArgumentException) {
+            }
         }
     }
 
