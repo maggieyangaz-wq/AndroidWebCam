@@ -55,6 +55,8 @@ release.yml), but they are tested.
   MAJOR × 1000000 + MINOR × 1000 + PATCH (enforced by `tools/release-version.sh`).
 - Tests run in GitHub Actions on every push to main and every pull request (test-release.yml); no
   Actions caches or artifacts (APKs go only to Releases).
+  Downloads in the tests (Gradle, Maven, SDK, npm, Playwright) go through
+  `tools/retry-download.sh`, which retries only network refusals (429/5xx, resets, timeouts).
 - No personal information (user names, GitHub account) in code, package names or the APK.
 - Rear camera only, picture never mirrored; LAN only (mobile data, VPN and loopback refused);
   no analytics or ads. Microphone only for live sound to H.264 viewers in the LAN (setting "Sound",

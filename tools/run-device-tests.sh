@@ -15,6 +15,7 @@
 # KEEP_EMULATOR=1 leaves an emulator started by this script running.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+ROOT="$PWD"
 
 API="${API_LEVEL:-30}"
 IMAGE="system-images;android-${API};default;x86_64"
@@ -92,7 +93,7 @@ prepare_device() {
 
 boot_emulator() {
   yes 2> /dev/null | "$BIN/sdkmanager" --licenses > /dev/null 2>&1 || true
-  "$BIN/sdkmanager" --install "emulator" "platform-tools" "$IMAGE" > /dev/null
+  tools/retry-download.sh "$BIN/sdkmanager" --install "emulator" "platform-tools" "$IMAGE" > /dev/null
   if ! "$SDK/emulator/emulator" -list-avds | grep -qx awc; then
     echo no | "$BIN/avdmanager" create avd --force --name awc --package "$IMAGE" --device pixel_5 > /dev/null
   fi
@@ -211,7 +212,7 @@ previous=$(git describe --tags --abbrev=0 --match 'v*' 2> /dev/null || true)
 if [ -n "$previous" ]; then
   echo "  previous release: $previous"
   git worktree add -q --detach "$WORK/prev" "$previous"
-  (cd "$WORK/prev" && ./gradlew -q --console=plain :app:assembleRelease -PawcVersionCode=200 -PawcVersionName=previous)
+  (cd "$WORK/prev" && "$ROOT/tools/retry-download.sh" ./gradlew -q --console=plain :app:assembleRelease -PawcVersionCode=200 -PawcVersionName=previous)
   cp "$WORK/prev/app/build/outputs/apk/release/app-release.apk" "$WORK/release-200.apk"
   git worktree remove --force "$WORK/prev"
 else
