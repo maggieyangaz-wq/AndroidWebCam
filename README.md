@@ -137,10 +137,10 @@ App 图标的原图是 [`design/app-icon.png`](design/app-icon.png)。修改原�
 
 ## 构建与发版（GitHub Actions）
 
-发版流程：**签名 → 出安装包 → 生成 Release 草稿 → 全部测试通过 → 正式发布**。测试也在 GitHub Actions 里跑，但只在出草稿和 Pull Request 时跑，平时推送不跑。
+发版流程：**签名 → 出安装包 → 生成 Release 草稿 → 全部测试通过 → 正式发布**。测试也在 GitHub Actions 里跑：每次推送到 `main` 和每个 Pull Request 都会跑。
 
 1. `main` 分支上有会进入 APK 的改动（`app/src/main`、`core/src/main`、Gradle 配置、`VERSION`、工作流本身）时，自动运行 [`release.yml`](.github/workflows/release.yml)：检查版本号规范 → 构建 release APK → 用仓库 Secrets 里的密钥签名 → 校验签名证书指纹和版本号 → 创建 **Release 草稿**（附 APK 和 `SHA256SUMS.txt`，更新内容取自 `CHANGELOG.md`；草稿不公开，旧的未发布草稿会被删除）。只改测试或文档不会触发；也可以在 Actions 页面手动运行。
-2. 草稿生成后自动运行 [`test-release.yml`](.github/workflows/test-release.yml)（“Test release candidate”）：在 GitHub 的 Linux 机器上（带 KVM 加速）对草稿的同一个提交执行全部测试，即 `tools/verify-release.sh`：单元测试、Lint、浏览器端到端测试、云端中转站测试，以及 **Android 11 模拟器端到端测试和覆盖升级测试**（见下方“测试”）。Pull Request 也会跑；也可以在 Actions 页面手动运行（输入要测的完整提交 SHA）。
+2. 同一次推送会自动运行 [`test-release.yml`](.github/workflows/test-release.yml)（“Test release candidate”）：在 GitHub 的 Linux 机器上（带 KVM 加速）对这个提交（也就是草稿的提交）执行全部测试，即 `tools/verify-release.sh`：单元测试、Lint、浏览器端到端测试、云端中转站测试，以及 **Android 11 模拟器端到端测试和覆盖升级测试**（见下方“测试”）。每个 Pull Request 也会跑；也可以在 Actions 页面手动运行（输入要测的完整提交 SHA）。
 3. 测试全部通过后，运行 [`publish-release.yml`](.github/workflows/publish-release.yml)（“Publish tested release”，输入版本号，如 `v1.2.0`）：它先确认 “Test release candidate” 在草稿的那个提交上通过了，否则拒绝发布；再重新下载草稿里的 APK，核对 SHA‑256 和签名证书指纹，然后把草稿转为正式 Release（此时才创建 tag、对外可见）。测试不通过的草稿不会发布，修复后的新草稿会替换它。
 
 - 版本号：见下方“版本号规范”。
