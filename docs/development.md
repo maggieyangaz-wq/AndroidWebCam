@@ -11,6 +11,7 @@
 3. 测试全部通过后，运行 [`publish-release.yml`](../.github/workflows/publish-release.yml)（“Publish tested release”，输入版本号，如 `v1.2.0`）：它先确认 “Test release candidate” 在草稿的那个提交上通过了，否则拒绝发布；再重新下载草稿里的 APK，核对 SHA‑256 和签名证书指纹，然后把草稿转为正式 Release（此时才创建 tag、对外可见）。测试不通过的草稿不会发布，修复后的新草稿会替换它。
 
 - 版本号：见下方“版本号规范”。
+- 下载 Gradle、依赖、Android SDK 和浏览器时，服务器偶尔会拒绝（请求太多或 502）。测试流程会先把需要的东西下载好，遇到这种情况等一会儿再试（最多 5 次，间隔 30 秒起逐次加倍，见 [`tools/retry-download.sh`](../tools/retry-download.sh)）；编译错误、测试失败不会重试。
 - **不占用 Actions 存储额度**：不使用 Actions 缓存、不上传构建产物（artifact），APK 只发布到 Releases（Release 附件不计入 Actions 存储额度）。仓库是公开的，GitHub 托管运行器的分钟数也不收费。
 - 需要的仓库 Secrets：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`（PKCS12，别名 `androidwebcam`）。密钥只保存在 GitHub Secrets 中，请勿提交到仓库（`.gitignore` 已屏蔽常见密钥文件）。
 - 依赖尽量少：AndroidX/Compose（Google）+ ZXing core（本地生成二维码）；HTTP/TLS/WebSocket 服务器是自己实现的，没有引入第三方网络库。Gradle Wrapper 和 Actions 均做了校验/固定版本。
