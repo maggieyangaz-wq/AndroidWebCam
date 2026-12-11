@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-[ -x relay/node_modules/.bin/wrangler ] || (cd relay && npm ci --no-audit --no-fund > /dev/null)
+[ -x relay/node_modules/.bin/wrangler ] || (cd relay && ../tools/retry-download.sh npm ci --no-audit --no-fund > /dev/null)
 
 # A phone key (as the phone's Keystore key would be) and an unknown one.
 node -e '
