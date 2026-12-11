@@ -1,6 +1,6 @@
 # Android WebCam — instructions for Claude sessions
 
-Android app that streams the rear camera to browsers on the local network (see README.md).
+Android app that streams the rear camera to browsers on the local network (see README.md; details in docs/).
 Talk to the user in Chinese. Develop directly on `main`.
 
 ## Release procedure (always automatic — never wait for the user to ask)
@@ -13,9 +13,12 @@ Every change that affects the app ends in a published release, in exactly this o
   untested. Never ask the user to test, install or look at a draft. When done, reply with the
   release link and one sentence on the test result.
 
-1. Before pushing: raise `VERSION` following the version convention (README "版本号规范":
+1. Before pushing: raise `VERSION` following the version convention (docs/development.md "版本号规范":
    PATCH for fixes, MINOR for compatible features, MAJOR for incompatible changes) and add the
-   version's section to `CHANGELOG.md` (Chinese, written for the user). `tools/release-version.sh`
+   version's section to `CHANGELOG.md` (Chinese, written for the user), and change README.md's
+   "当前版本" line to the new version. That line is the only README change a release makes: new
+   features go in CHANGELOG.md, how-to and details in the matching file under docs/ (keep README
+   short; the user's wish, Dec 2026; `tools/verify-release.sh` checks the line). `tools/release-version.sh`
    and `./gradlew :core:test :app:testReleaseUnitTest :app:lintRelease` must pass.
 2. Push to `main`. The workflow "Build and sign (draft release)" (`.github/workflows/release.yml`)
    builds and signs the APK and creates a **draft** release `vMAJOR.MINOR.PATCH`. Watch it with the
