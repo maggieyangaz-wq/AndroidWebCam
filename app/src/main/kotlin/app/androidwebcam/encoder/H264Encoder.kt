@@ -72,7 +72,7 @@ class H264Encoder(
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                     setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1) // a lost picture is replaced within a second
                     setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) // lowest latency, in-order output
                     if (profile != null && level != null) {
