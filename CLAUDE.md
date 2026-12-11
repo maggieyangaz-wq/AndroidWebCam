@@ -21,14 +21,15 @@ Every change that affects the app ends in a published release, in exactly this o
    builds and signs the APK and creates a **draft** release `vMAJOR.MINOR.PATCH`. Watch it with the
    GitHub MCP tools (`actions_list`, `get_job_logs`, `list_releases`). If it fails, fix and push again.
 3. The draft's commit is tested on GitHub's Linux runners (with KVM): the workflow "Test release
-   candidate" (`.github/workflows/test-release.yml`) starts by itself when the draft build succeeds
+   candidate" (`.github/workflows/test-release.yml`) starts by itself on the same push
    and runs `tools/verify-release.sh` on exactly that commit: unit tests + lint, the browser
    end-to-end test, the cloud relay tests (local Workers runtime) and, on an Android 11 (API 30)
    emulator, the functional end-to-end test and the upgrade-install tests (in-place update keeps
    settings and TLS certificate; release build installs over the previous release; downgrade
    refused). The user's choice (Dec 2026): this run is the test gate, because Claude's cloud
-   environments cannot download the Android SDK. It also runs on pull requests, and can be started
-   by hand with input `ref` = the full commit SHA. It never runs on ordinary pushes (minutes matter).
+   environments cannot download the Android SDK. It runs on every push to main and every pull request
+   (the repo is public, so runner minutes are free; the user's word, Dec 2026), and can be started
+   by hand with input `ref` = the full commit SHA.
    Where an environment can run it, `EMULATOR_ACCEL=off tools/verify-release.sh` locally is the same check.
 4. Only when that run passed: run the workflow "Publish tested release" (`publish-release.yml`, input
    `tag`). It refuses to publish unless "Test release candidate" passed on the draft's commit (or
@@ -38,7 +39,8 @@ Every change that affects the app ends in a published release, in exactly this o
    one), and step 3 runs again by itself.
    Never publish a draft whose tests did not all pass.
 
-Test-only, tool and documentation changes do not create drafts (see the `paths` filter).
+Test-only, tool and documentation changes do not create drafts (see the `paths` filter in
+release.yml), but they are tested.
 
 ## Invariants
 
@@ -48,8 +50,8 @@ Test-only, tool and documentation changes do not create drafts (see the `paths` 
   certificate SHA-256 is in README.md and both workflows.
 - Versions only increase and a published version is never reused; versionCode =
   MAJOR × 1000000 + MINOR × 1000 + PATCH (enforced by `tools/release-version.sh`).
-- Tests run in GitHub Actions only for release candidates and pull requests (test-release.yml), never
-  on every push; no Actions caches or artifacts (APKs go only to Releases).
+- Tests run in GitHub Actions on every push to main and every pull request (test-release.yml); no
+  Actions caches or artifacts (APKs go only to Releases).
 - No personal information (user names, GitHub account) in code, package names or the APK.
 - Rear camera only, picture never mirrored; LAN only (mobile data, VPN and loopback refused);
   no analytics or ads. Microphone only for live sound to H.264 viewers in the LAN (setting "Sound",
