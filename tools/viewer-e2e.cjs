@@ -224,6 +224,10 @@ async function record(page, ms) {
         !battery.low && !battery.charging && battery.inStage, JSON.stringify(battery));
       if (mode === 'h264') {
         // Pictures are held briefly and drawn at the pace the phone took them: steady, about 30 per second.
+        // Measured once playback has settled: in the first second a slow decoder may still skip ahead
+        // to the next keyframe (by design). Within the 3 s window every gap counts, including the one
+        // before the first picture and after the last, so a stall anywhere in it still fails.
+        await page.waitForTimeout(2000);
         const cadence = await page.evaluate(async () => {
           const draw = CanvasRenderingContext2D.prototype.drawImage;
           const times = [];
@@ -231,16 +235,20 @@ async function record(page, ms) {
             if (this.canvas && this.canvas.id === 'canvas') times.push(performance.now());
             return draw.apply(this, args);
           };
+          const start = performance.now();
           await new Promise((resolve) => setTimeout(resolve, 3000));
+          const end = performance.now();
           CanvasRenderingContext2D.prototype.drawImage = draw;
+          const marks = [start, ...times, end];
           let maxGap = 0;
-          for (let i = 1; i < times.length; i++) maxGap = Math.max(maxGap, times[i] - times[i - 1]);
+          for (let i = 1; i < marks.length; i++) maxGap = Math.max(maxGap, marks[i] - marks[i - 1]);
           return { drawn: times.length, maxGap: Math.round(maxGap) };
         });
         check('live picture: drawn steadily at the phone\'s pace (about 30 per second)',
           cadence.drawn >= 75 && cadence.drawn <= 105 && cadence.maxGap < 200, JSON.stringify(cadence));
+      } else {
+        await page.waitForTimeout(2000);
       }
-      await page.waitForTimeout(2000);
       await page.screenshot({ path: `${outDir}/viewer-${mode}.png` });
       check('stats visible', (await page.textContent('#stats')).length > 0, await page.textContent('#stats'));
       check('no CSP violations or script errors', problems.length === 0, problems.join(' | '));
