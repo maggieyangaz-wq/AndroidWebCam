@@ -2,30 +2,18 @@ name: Test release candidate
 
 # Runs the complete release verification (tools/verify-release.sh: version convention, unit tests,
 # Android Lint, browser end-to-end test, cloud relay tests, Android 11 emulator tests) on a GitHub
-# Linux runner with KVM. Runs only for release candidates and pull requests, never on every push:
-#   - automatically after "Build and sign (draft release)" created a draft (tests the draft's commit);
-#   - on pull requests that change the app, its tests or its tools;
+# Linux runner with KVM. The repository is public, so GitHub-hosted runner minutes are free and the
+# tests run on every change:
+#   - on every push to main (this also covers the draft release that push builds: same commit);
+#   - on every pull request;
 #   - by hand (Actions page or API) for a given commit, e.g. a draft's commit.
 # "Publish tested release" (publish-release.yml) publishes a draft only if a run of this workflow
 # passed on exactly the draft's commit. The run's name is "Test <commit>" so that check can find it.
 # No Actions caches and no artifacts: nothing is stored in GitHub Actions storage.
 on:
-  workflow_run:
-    workflows: ["Build and sign (draft release)"]
-    types: [completed]
+  push:
+    branches: [main]
   pull_request:
-    paths:
-      - "app/**"
-      - "core/**"
-      - "relay/**"
-      - "tools/**"
-      - "gradle/**"
-      - "*.gradle.kts"
-      - "gradle.properties"
-      - "gradlew"
-      - "VERSION"
-      - "CHANGELOG.md"
-      - ".github/workflows/test-release.yml"
   workflow_dispatch:
     inputs:
       ref:
@@ -33,13 +21,13 @@ on:
         required: true
         type: string
 
-run-name: Test ${{ inputs.ref || github.event.workflow_run.head_sha || github.event.pull_request.head.sha || github.sha }}
+run-name: Test ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: test-release-${{ inputs.ref || github.event.workflow_run.head_sha || github.event.pull_request.head.sha || github.sha }}
+  group: test-release-${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
   cancel-in-progress: true
 
 env:
@@ -48,14 +36,12 @@ env:
 jobs:
   verify:
     name: Full release verification (browser + Android 11 emulator)
-    # After a draft build: only when the build succeeded.
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ inputs.ref || github.event.workflow_run.head_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0 # the upgrade test builds the previous release from its tag
           persist-credentials: false
 
