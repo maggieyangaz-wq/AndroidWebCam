@@ -222,6 +222,24 @@ async function record(page, ms) {
       check("the phone's battery shown on the picture (stays in fullscreen)",
         battery.visible && battery.text === '手机电量 76%' && battery.fill === '76%' && battery.title === '推流手机的电量：76%' &&
         !battery.low && !battery.charging && battery.inStage, JSON.stringify(battery));
+      if (mode === 'h264') {
+        // Pictures are held briefly and drawn at the pace the phone took them: steady, about 30 per second.
+        const cadence = await page.evaluate(async () => {
+          const draw = CanvasRenderingContext2D.prototype.drawImage;
+          const times = [];
+          CanvasRenderingContext2D.prototype.drawImage = function (...args) {
+            if (this.canvas && this.canvas.id === 'canvas') times.push(performance.now());
+            return draw.apply(this, args);
+          };
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          CanvasRenderingContext2D.prototype.drawImage = draw;
+          let maxGap = 0;
+          for (let i = 1; i < times.length; i++) maxGap = Math.max(maxGap, times[i] - times[i - 1]);
+          return { drawn: times.length, maxGap: Math.round(maxGap) };
+        });
+        check('live picture: drawn steadily at the phone\'s pace (about 30 per second)',
+          cadence.drawn >= 75 && cadence.drawn <= 105 && cadence.maxGap < 200, JSON.stringify(cadence));
+      }
       await page.waitForTimeout(2000);
       await page.screenshot({ path: `${outDir}/viewer-${mode}.png` });
       check('stats visible', (await page.textContent('#stats')).length > 0, await page.textContent('#stats'));

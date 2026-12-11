@@ -602,12 +602,96 @@
     decoder = new VideoDecoder({ output: onDecodedFrame, error: onDecoderError });
     decoder.configure(decoderConfig);
     waitingKey = true;
+    resetPlayout();
   }
 
   function closeDecoder() {
+    resetPlayout();
     if (decoder) {
       try { if (decoder.state !== 'closed') decoder.close(); } catch (e) { /* ignore */ }
       decoder = null;
+    }
+  }
+
+  // Smooth playback. Wi-Fi delivers pictures in bursts: drawn the moment they arrive, a short hold-up
+  // shows as a stop followed by a jump. Pictures are instead held briefly and decoded at the pace the
+  // phone took them (its timestamps), PLAYOUT_DELAY after the quickest recent arrival. The hold grows a
+  // little while pictures keep arriving late and shrinks back once the network is steady again.
+  const PLAYOUT_DELAY_MIN_MS = 100;
+  const PLAYOUT_DELAY_MAX_MS = 250;
+  const PLAYOUT_DELAY_STEP_MS = 25;
+  const PLAYOUT_RELAX_MS = 10000; // no late picture for this long: hold one step less
+  const PLAYOUT_FLOOR_MS = 5000; // the quickest arrival is re-measured this often (clock drift)
+  const PLAYOUT_RESET_MS = 1000; // a picture this late, or a jump in the phone's clock: start over
+  const PLAYOUT_MAX_PENDING = 60; // never hold more than about two seconds of pictures
+  let pending = []; // pictures waiting for their time: { due, key, timestamp, data }
+  let pumpTimer = null;
+  let playoutBase = null; // quickest recent arrival: min of (arrival ms - timestamp ms)
+  let floorMin = Infinity;
+  let floorStart = 0;
+  let playoutDelay = PLAYOUT_DELAY_MIN_MS;
+  let lastLate = 0;
+
+  function resetPlayout() {
+    pending = [];
+    if (pumpTimer) { clearTimeout(pumpTimer); pumpTimer = null; }
+    playoutBase = null;
+  }
+
+  /** Queues a received picture for decoding at its time; decodes at once while the page is hidden. */
+  function schedulePicture(key, timestamp, data) {
+    const now = performance.now();
+    const arrival = now - timestamp / 1000;
+    if (playoutBase === null || arrival < playoutBase || arrival - playoutBase > PLAYOUT_RESET_MS) {
+      if (playoutBase !== null && arrival - playoutBase > PLAYOUT_RESET_MS) flushPending();
+      playoutBase = arrival;
+      floorMin = arrival;
+      floorStart = now;
+    } else {
+      floorMin = Math.min(floorMin, arrival);
+      if (now - floorStart >= PLAYOUT_FLOOR_MS) {
+        playoutBase = floorMin;
+        floorMin = Infinity;
+        floorStart = now;
+      }
+    }
+    if (arrival - playoutBase > playoutDelay) {
+      lastLate = now;
+      playoutDelay = Math.min(PLAYOUT_DELAY_MAX_MS, playoutDelay + PLAYOUT_DELAY_STEP_MS);
+    } else if (now - lastLate > PLAYOUT_RELAX_MS && playoutDelay > PLAYOUT_DELAY_MIN_MS) {
+      lastLate = now;
+      playoutDelay = Math.max(PLAYOUT_DELAY_MIN_MS, playoutDelay - PLAYOUT_DELAY_STEP_MS);
+    }
+    pending.push({ due: timestamp / 1000 + playoutBase + playoutDelay, key, timestamp, data });
+    if (!pumpTimer) pump();
+  }
+
+  function pump() {
+    pumpTimer = null;
+    const now = performance.now();
+    while (pending.length && (pending[0].due <= now + 2 || document.hidden || pending.length > PLAYOUT_MAX_PENDING)) {
+      decodePicture(pending.shift());
+    }
+    if (pending.length) pumpTimer = setTimeout(pump, Math.max(0, pending[0].due - now));
+  }
+
+  function flushPending() {
+    while (pending.length) decodePicture(pending.shift());
+  }
+
+  function decodePicture(picture) {
+    if (!decoder || decoder.state !== 'configured') return;
+    if (!picture.key && decoder.decodeQueueSize > 8) {
+      // Decoder is falling behind: skip to the next keyframe to keep latency low.
+      pending = [];
+      waitingKey = true;
+      send({ type: 'keyframe' });
+      return;
+    }
+    try {
+      decoder.decode(new EncodedVideoChunk({ type: picture.key ? 'key' : 'delta', timestamp: picture.timestamp, data: picture.data }));
+    } catch (e) {
+      onDecoderError(e);
     }
   }
 
@@ -624,18 +708,8 @@
     if (recording && recording.kind === 'h264') recordFrame(buffer, key, timestamp);
     if (!decoder || decoder.state !== 'configured') return;
     if (waitingKey && !key) return;
-    if (!key && decoder.decodeQueueSize > 8) {
-      // Decoder is falling behind: skip to the next keyframe to keep latency low.
-      waitingKey = true;
-      send({ type: 'keyframe' });
-      return;
-    }
     waitingKey = false;
-    try {
-      decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data: new Uint8Array(buffer, 10) }));
-    } catch (e) {
-      onDecoderError(e);
-    }
+    schedulePicture(key, timestamp, new Uint8Array(buffer, 10));
   }
 
   function onDecodedFrame(frame) {
