@@ -51,7 +51,7 @@ jobs:
       - name: Verify Gradle wrapper checksum
         run: |
           version=$(sed -n 's/^distributionUrl=.*gradle-\([0-9.]*\)-bin\.zip$/\1/p' gradle/wrapper/gradle-wrapper.properties)
-          expected=$(curl -fsSL "https://services.gradle.org/distributions/gradle-${version}-wrapper.jar.sha256")
+          expected=$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 15 "https://services.gradle.org/distributions/gradle-${version}-wrapper.jar.sha256")
           echo "${expected}  gradle/wrapper/gradle-wrapper.jar" | sha256sum --check
 
       - name: Enable KVM for the Android emulator
@@ -63,11 +63,24 @@ jobs:
 
       - name: Install test tools (ffmpeg, emulator libraries, Playwright + Chromium)
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q ffmpeg fonts-dejavu-core libpulse0 libnss3 > /dev/null
-          npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/pw" playwright@1 > /dev/null
-          "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium > /dev/null
+          sudo apt-get -o Acquire::Retries=5 update -q
+          sudo apt-get -o Acquire::Retries=5 install -y -q ffmpeg fonts-dejavu-core libpulse0 libnss3 > /dev/null
+          tools/retry-download.sh npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/pw" playwright@1 > /dev/null
+          tools/retry-download.sh "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium > /dev/null
           echo "NODE_PATH=$RUNNER_TEMP/pw/node_modules" >> "$GITHUB_ENV"
+
+      # Maven Central and GitHub sometimes refuse a burst of downloads (HTTP 429 or 502). Gradle
+      # retries each request more patiently, and everything the build needs is downloaded first in
+      # a step that tries again after a pause (tools/retry-download.sh), so the tests below find it
+      # in Gradle's local cache. Nothing is kept between runs (no Actions caches).
+      - name: Download Gradle and the build's dependencies (retried when a server refuses)
+        run: |
+          mkdir -p ~/.gradle
+          printf '%s\n' 'systemProp.org.gradle.internal.repository.max.retries=8' \
+            'systemProp.org.gradle.internal.repository.initial.backoff=2000' >> ~/.gradle/gradle.properties
+          tools/retry-download.sh ./gradlew --console=plain :core:test :app:testReleaseUnitTest :app:lintRelease \
+            :app:assembleDebug :app:assembleDebugAndroidTest
+          (cd relay && ../tools/retry-download.sh npm ci --no-audit --no-fund > /dev/null)
 
       - name: Run tools/verify-release.sh
         run: |
