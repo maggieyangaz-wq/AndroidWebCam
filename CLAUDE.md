@@ -9,7 +9,7 @@ Every change that affects the app ends in a published release, in exactly this o
 
 - The user's rule: a change the user asked for is pushed and released without asking first (the
   project rule "don't change the app or push on your own" only covers changes nobody asked for).
-  Run every test yourself, including the emulator tests, before publishing; never publish
+  Every test, including the emulator tests, must pass before publishing (step 3); never publish
   untested. Never ask the user to test, install or look at a draft. When done, reply with the
   release link and one sentence on the test result.
 
@@ -20,16 +20,22 @@ Every change that affects the app ends in a published release, in exactly this o
 2. Push to `main`. The workflow "Build and sign (draft release)" (`.github/workflows/release.yml`)
    builds and signs the APK and creates a **draft** release `vMAJOR.MINOR.PATCH`. Watch it with the
    GitHub MCP tools (`actions_list`, `get_job_logs`, `list_releases`). If it fails, fix and push again.
-3. Test that commit in this environment: `EMULATOR_ACCEL=off tools/verify-release.sh`
-   (no KVM here; drop the variable where KVM exists). It runs unit tests + lint, the browser
-   end-to-end test, the cloud relay tests (local Workers runtime) and, on an Android 11 (API 30) emulator, the functional end-to-end test and the
-   upgrade-install tests (in-place update keeps settings and TLS certificate; release build installs
-   over the previous release; downgrade refused). `KEEP_EMULATOR=1` keeps the emulator for reruns.
-4. Only when it ends with `ALL CHECKS PASSED`: run the workflow "Publish tested release"
-   (`publish-release.yml`, input `tag`) with `mcp__github__actions_run_trigger`, confirm the release
-   is published (not a draft), then tell the user the version and what changed.
+3. The draft's commit is tested on GitHub's Linux runners (with KVM): the workflow "Test release
+   candidate" (`.github/workflows/test-release.yml`) starts by itself when the draft build succeeds
+   and runs `tools/verify-release.sh` on exactly that commit: unit tests + lint, the browser
+   end-to-end test, the cloud relay tests (local Workers runtime) and, on an Android 11 (API 30)
+   emulator, the functional end-to-end test and the upgrade-install tests (in-place update keeps
+   settings and TLS certificate; release build installs over the previous release; downgrade
+   refused). The user's choice (Dec 2026): this run is the test gate, because Claude's cloud
+   environments cannot download the Android SDK. It also runs on pull requests, and can be started
+   by hand with input `ref` = the full commit SHA. It never runs on ordinary pushes (minutes matter).
+   Where an environment can run it, `EMULATOR_ACCEL=off tools/verify-release.sh` locally is the same check.
+4. Only when that run passed: run the workflow "Publish tested release" (`publish-release.yml`, input
+   `tag`). It refuses to publish unless "Test release candidate" passed on the draft's commit (or
+   `local_tests_passed` is set after a local `ALL CHECKS PASSED`). Confirm the release is published
+   (not a draft), then tell the user the version and what changed.
 5. If anything fails: fix it and push again with the same version (the new draft replaces the old
-   one), repeat from step 3.
+   one), and step 3 runs again by itself.
    Never publish a draft whose tests did not all pass.
 
 Test-only, tool and documentation changes do not create drafts (see the `paths` filter).
@@ -42,7 +48,8 @@ Test-only, tool and documentation changes do not create drafts (see the `paths` 
   certificate SHA-256 is in README.md and both workflows.
 - Versions only increase and a published version is never reused; versionCode =
   MAJOR × 1000000 + MINOR × 1000 + PATCH (enforced by `tools/release-version.sh`).
-- No tests in GitHub Actions, no Actions caches or artifacts (APKs go only to Releases).
+- Tests run in GitHub Actions only for release candidates and pull requests (test-release.yml), never
+  on every push; no Actions caches or artifacts (APKs go only to Releases).
 - No personal information (user names, GitHub account) in code, package names or the APK.
 - Rear camera only, picture never mirrored; LAN only (mobile data, VPN and loopback refused);
   no analytics or ads. Microphone only for live sound to H.264 viewers in the LAN (setting "Sound",

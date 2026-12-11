@@ -1,8 +1,10 @@
 name: Publish tested release
 
 # Turns a draft created by "Build and sign (draft release)" into a public release.
-# Run it only after the draft's commit passed the local tests. Before publishing it
-# re-checks the draft's APK checksum and signing certificate.
+# It publishes only a draft whose commit passed the full release verification: a successful run of
+# "Test release candidate" (test-release.yml) on exactly that commit, or, when tools/verify-release.sh
+# ended with "ALL CHECKS PASSED" on that commit in a development environment, local_tests_passed.
+# Before publishing it re-checks the draft's APK checksum and signing certificate.
 on:
   workflow_dispatch:
     inputs:
@@ -10,9 +12,15 @@ on:
         description: "Draft release tag to publish, e.g. v1.2.0"
         required: true
         type: string
+      local_tests_passed:
+        description: "Only if tools/verify-release.sh ended with ALL CHECKS PASSED on the draft's commit outside Actions"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: publish-release
@@ -33,6 +41,27 @@ jobs:
         run: |
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Invalid tag: expected vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+
+      - name: Require passing tests for the draft's commit
+        env:
+          LOCAL_TESTS_PASSED: ${{ inputs.local_tests_passed }}
+        run: |
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" --jq ".[] | select(.tag_name == \"$TAG\") | .target_commitish")
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not find the commit of draft ${TAG}."
+            exit 1
+          fi
+          echo "Draft ${TAG} was built from ${sha}."
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/test-release.yml/runs?status=success&per_page=100" \
+            --jq "[.workflow_runs[] | select(.display_title == \"Test ${sha}\")] | length")
+          if [ "${passed:-0}" -gt 0 ]; then
+            echo "\"Test release candidate\" passed on ${sha}."
+          elif [ "$LOCAL_TESTS_PASSED" = "true" ]; then
+            echo "Publishing on the confirmation that tools/verify-release.sh passed locally on ${sha}."
+          else
+            echo "::error::No passing \"Test release candidate\" run for ${sha}. Run it first (it starts by itself after each draft build)."
             exit 1
           fi
 
