@@ -1,6 +1,7 @@
 package app.androidwebcam
 
 import android.Manifest
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaCodec
 import android.media.MediaFormat
@@ -203,6 +204,7 @@ class StreamingDeviceTest {
                 val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
                 log("mjpeg ${bitmap.width}x${bitmap.height}")
                 assertTrue("MJPEG must be portrait like the H.264 stream", bitmap.height > bitmap.width)
+                assertNotBlack("MJPEG frame", bitmap)
             }
 
             // Single picture for AI tools on a computer: logged-in clients only, a real portrait JPEG,
@@ -215,6 +217,7 @@ class StreamingDeviceTest {
                 val bitmap = BitmapFactory.decodeByteArray(r.body, 0, r.body.size)
                 log("snapshot ${bitmap.width}x${bitmap.height}")
                 assertTrue("snapshot must be portrait like the stream", bitmap.height > bitmap.width)
+                assertNotBlack("snapshot", bitmap)
                 val last = StreamController.state.value.lastSnapshot
                 assertEquals(host, last?.address)
                 assertTrue(StreamController.state.value.snapshotCount >= 1)
@@ -261,6 +264,7 @@ class StreamingDeviceTest {
                 assertEquals(200, viaKey.status)
                 val picture = BitmapFactory.decodeByteArray(viaKey.body, 0, viaKey.body.size)
                 assertTrue(picture.height > picture.width)
+                assertNotBlack("snapshot with an AI key (no viewer open, screen in black standby)", picture)
                 assertEquals("AI key · curl", StreamController.state.value.lastSnapshot?.client)
                 assertTrue(StreamController.state.value.aiKeys.any { it.address == host })
                 StreamController.revokeAiKeys()
@@ -424,6 +428,28 @@ class StreamingDeviceTest {
     // ------------------------------------------------------------------ helpers
 
     private fun log(message: String) = println("AWC-TEST $message")
+
+    /**
+     * A picture must show the camera's scene, not an empty (black) frame. The emulator's back
+     * camera films a lit virtual room, so a real frame has many bright pixels and visible detail.
+     */
+    private fun assertNotBlack(what: String, bitmap: Bitmap) {
+        var bright = 0
+        var samples = 0
+        var min = 255
+        var max = 0
+        val step = maxOf(1, minOf(bitmap.width, bitmap.height) / 48)
+        for (y in 0 until bitmap.height step step) for (x in 0 until bitmap.width step step) {
+            val c = bitmap.getPixel(x, y)
+            val luma = (299 * ((c shr 16) and 0xff) + 587 * ((c shr 8) and 0xff) + 114 * (c and 0xff)) / 1000
+            if (luma > 40) bright++
+            if (luma < min) min = luma
+            if (luma > max) max = luma
+            samples++
+        }
+        log("$what: ${100 * bright / samples}% bright pixels, luma $min..$max")
+        assertTrue("$what is black (${100 * bright / samples}% bright pixels, luma $min..$max)", bright * 10 >= samples && max - min >= 30)
+    }
 
     /** Runs a command as the shell user (like adb shell) and returns its output. */
     private fun shell(command: String): String {
