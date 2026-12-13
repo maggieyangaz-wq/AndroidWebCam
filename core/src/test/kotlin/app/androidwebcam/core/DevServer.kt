@@ -15,7 +15,7 @@ import java.io.File
 
 /**
  * Development server used for browser end-to-end tests of the viewer. Only loopback
- * clients are accepted. Writes {"code": ..., "pair": ..., "fingerprint": ..., "pin": ...} to the info file.
+ * clients are accepted; https://dock.test may embed the viewer (stands in for LinkDock). Writes {"code": ..., "pair": ..., "fingerprint": ..., "pin": ...} to the info file.
  * With an AAC file (ADTS), its sound is sent next to the picture like the phone's microphone.
  * The phone's battery is always 76 %, not charging.
  */
@@ -28,7 +28,8 @@ fun main(args: Array<String>) {
     val access = AccessControl()
     val hub = StreamHub(object : StreamHub.Listener {})
     val server = WebCamServer(
-        WebCamServer.Options(port = port, appVersion = "dev"),
+        // tools/embedded-e2e.cjs shows the viewer inside a page of this made-up site (as LinkDock does).
+        WebCamServer.Options(port = port, appVersion = "dev", embedder = { it == "https://dock.test" }),
         IdentityKeyManager(identity),
         access,
         hub,

@@ -13,6 +13,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import app.androidwebcam.core.http.WebSocket
+import app.androidwebcam.core.tls.LanCertificateAuthority
 import app.androidwebcam.core.tls.ServerIdentity
 import app.androidwebcam.service.AudioState
 import app.androidwebcam.service.Phase
@@ -114,6 +115,27 @@ class StreamingDeviceTest {
                 assertTrue(page.text.contains("app.js"))
                 assertTrue(page.header("content-security-policy")!!.contains("default-src 'none'"))
                 assertEquals(421, c.request("GET", "/", "evil.example:${state.port}").status)
+            }
+
+            // LAN CA (installed once on an iPhone/iPad for LinkDock): the phone presents its certificate
+            // with the CA, both keys live in the Keystore, and the CA is offered as a configuration profile.
+            connect(tls, host, state.port).use { c ->
+                val chain = c.socket.session.peerCertificates
+                assertEquals("certificate + LAN CA", 2, chain.size)
+                val leaf = chain[0] as X509Certificate
+                val ca = chain[1] as X509Certificate
+                assertTrue(LanCertificateAuthority.isLanCa(ca))
+                assertTrue(LanCertificateAuthority.issuedBy(leaf, ca))
+                assertTrue(host in ServerIdentity.subjectAltIps(leaf))
+                assertEquals(state.caFingerprint, ServerIdentity.fingerprint(ca.encoded))
+                val keyStore = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                assertTrue("LAN CA key in the Keystore", keyStore.containsAlias("awc_lan_ca_v1"))
+                assertTrue(ca.publicKey.encoded.contentEquals(keyStore.getCertificate("awc_lan_ca_v1").publicKey.encoded))
+                val profile = c.request("GET", "/ca.mobileconfig", authority)
+                assertEquals(200, profile.status)
+                assertEquals("application/x-apple-aspen-config", profile.header("content-type"))
+                assertTrue(profile.text.contains(Base64.getEncoder().encodeToString(ca.encoded)))
+                log("LAN CA ${state.caName}: certificate chain and profile ok")
             }
 
             val cookie = connect(tls, host, state.port).use { c ->

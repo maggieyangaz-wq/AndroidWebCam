@@ -65,4 +65,8 @@ release.yml), but they are tested.
   "cloud AI access" turned on, while streaming, one TLS connection to the user's own relay
   (`relay/worker.js`); the phone authenticates with its Keystore key and pictures are end-to-end
   encrypted per cloud agent, so the relay never sees them. Live video never leaves the LAN.
+- Only LinkDock (the owner's multi-app web page) may embed the viewer: `frame-ancestors` names it only
+  when the page request comes from it, and the code keeps only the SHA-256 of its address (the
+  address itself stays out of this public repo). The phone's LAN CA (iPhone/iPad trust it once for
+  LinkDock) keeps its critical name constraints: private IPv4 ranges only, no DNS names.
 - Target device: OnePlus Nord N10 5G, Android 11 (API 30); minSdk 30 (older Android versions were dropped in 1.5.1).

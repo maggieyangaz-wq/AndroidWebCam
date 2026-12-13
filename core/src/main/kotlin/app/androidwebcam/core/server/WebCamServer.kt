@@ -17,6 +17,7 @@ import app.androidwebcam.core.stream.EncodedFrame
 import app.androidwebcam.core.stream.StreamHub
 import app.androidwebcam.core.stream.VideoConfig
 import app.androidwebcam.core.tls.IdentityKeyManager
+import app.androidwebcam.core.tls.LanCertificateAuthority
 import app.androidwebcam.core.tls.Tls
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -27,6 +28,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.RejectedExecutionException
@@ -46,7 +48,9 @@ import javax.net.ssl.SSLSocket
  *  - allowed network path (decided by [ConnectionPolicy] before the TLS handshake);
  *  - a Host header naming this server's IP:port (DNS-rebinding defense);
  *  - Origin on state-changing requests and WebSocket upgrades (CSRF / CSWSH defense);
- *  - a valid session cookie bound to the viewer's IP for anything that shows video.
+ *  - a valid session bound to the viewer's IP for anything that shows video: a cookie, or inside
+ *    LinkDock (which may embed the viewer; Safari keeps no cookies for embedded pages) a token the
+ *    page holds itself and sends in a header.
  */
 class WebCamServer(
     private val options: Options,
@@ -75,6 +79,11 @@ class WebCamServer(
         val snapshotWaitMs: Long = 10_000,
         /** Minimum time between two snapshots for one network address. */
         val snapshotIntervalMs: Long = 1_000,
+        /**
+         * Whether the page at this origin (scheme://host[:port], from the Referer of the page request)
+         * may show the viewer inside its own page (CSP frame-ancestors). Only LinkDock's web app.
+         */
+        val embedder: (String) -> Boolean = ::isLinkDock,
     )
 
     fun interface ConnectionPolicy {
@@ -264,6 +273,7 @@ class WebCamServer(
             "/", "/index.html" -> onlyGet(x) { serveAsset(x, "index.html") }
             "/app.js", "/style.css", "/favicon.png" -> onlyGet(x) { serveAsset(x, path.substring(1)) }
             "/$AI_BRIDGE" -> onlyGet(x) { serveAsset(x, AI_BRIDGE, download = true) }
+            "/ca.mobileconfig" -> onlyGet(x) { caProfile(x) }
             "/robots.txt" -> onlyGet(x) { respond(x, HttpResponse(200).text("User-agent: *\nDisallow: /\n")) }
             "/api/status" -> onlyGet(x) { status(x) }
             "/api/login" -> onlyPost(x) { login(x) }
@@ -290,6 +300,19 @@ class WebCamServer(
         val response = HttpResponse(200).body(asset.bytes, asset.contentType)
         if (download) response.header("Content-Disposition", "attachment; filename=\"$name\"")
         return respond(x, response)
+    }
+
+    /**
+     * The LAN CA as an Apple configuration profile, for installing it once on an iPhone/iPad (public
+     * data, no login: the device has not been trusted yet). 404 while the certificate is self-signed.
+     */
+    private fun caProfile(x: Exchange): Boolean {
+        val ca = keyManager.identity.issuer ?: return respond(x, error(404))
+        return respond(
+            x,
+            HttpResponse(200).body(LanCertificateAuthority.mobileConfig(ca), "application/x-apple-aspen-config")
+                .header("Content-Disposition", "attachment; filename=\"AndroidWebCam.mobileconfig\""),
+        )
     }
 
     private fun status(x: Exchange): Boolean {
@@ -333,7 +356,7 @@ class WebCamServer(
 
     private fun logout(x: Exchange): Boolean {
         if (!sameOrigin(x)) return respond(x, error(403))
-        access.logout(x.request.cookie(AccessControl.SESSION_COOKIE))
+        access.logout(sessionToken(x))
         return respond(
             x,
             HttpResponse(204).header("Set-Cookie", "${AccessControl.SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0"),
@@ -341,13 +364,18 @@ class WebCamServer(
     }
 
     private fun respondLogin(x: Exchange, result: LoginResult): Boolean = when (result) {
-        is LoginResult.Success -> respond(
-            x,
-            HttpResponse(204).header(
-                "Set-Cookie",
-                "${AccessControl.SESSION_COOKIE}=${result.sessionToken}; Path=/; Secure; HttpOnly; SameSite=Strict",
-            ),
-        )
+        // Embedded in LinkDock: Safari would drop the cookie, so the page keeps the token itself.
+        is LoginResult.Success -> if (x.request.header(EMBEDDED_HEADER) == "1") {
+            respond(x, HttpResponse(200).json(Json.obj("session" to Json.quote(result.sessionToken))))
+        } else {
+            respond(
+                x,
+                HttpResponse(204).header(
+                    "Set-Cookie",
+                    "${AccessControl.SESSION_COOKIE}=${result.sessionToken}; Path=/; Secure; HttpOnly; SameSite=Strict",
+                ),
+            )
+        }
         is LoginResult.Invalid -> respond(
             x,
             HttpResponse(401).json(Json.obj("error" to Json.quote("invalid"), "attemptsLeft" to result.attemptsBeforeLock.toString())),
@@ -360,17 +388,21 @@ class WebCamServer(
     }
 
     private fun websocket(x: Exchange): Boolean {
-        val token = x.request.cookie(AccessControl.SESSION_COOKIE)
-        authenticate(x) ?: return respond(x, unauthorized(), keepAlive = false)
+        // Browsers cannot add headers to a WebSocket: an embedded viewer offers its token as a subprotocol.
+        val offered = x.request.header("sec-websocket-protocol")?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        val token = sessionToken(x) ?: offered.firstOrNull { it.startsWith(WS_SESSION_PREFIX) }?.removePrefix(WS_SESSION_PREFIX)
+        if (access.authenticate(token, x.remote) == null) return respond(x, unauthorized(), keepAlive = false)
         if (!sameOrigin(x)) return respond(x, error(403), keepAlive = false)
+        if (offered.isNotEmpty() && WS_PROTOCOL !in offered) return respond(x, error(400), keepAlive = false)
         val accept = WebSocket.validateUpgrade(x.request) ?: return respond(x, error(400), keepAlive = false)
         val viewer = registerViewer(x, "H.264") ?: return respond(x, busy(), keepAlive = false)
         try {
-            HttpResponse(101)
+            val upgrade = HttpResponse(101)
                 .header("Upgrade", "websocket")
                 .header("Connection", "Upgrade")
                 .header("Sec-WebSocket-Accept", accept)
-                .writeTo(x.output, keepAlive = true)
+            if (offered.isNotEmpty()) upgrade.header("Sec-WebSocket-Protocol", WS_PROTOCOL)
+            upgrade.writeTo(x.output, keepAlive = true)
             streamVideo(x, token!!)
         } finally {
             unregisterViewer(viewer)
@@ -481,8 +513,9 @@ class WebCamServer(
     }
 
     private fun mjpeg(x: Exchange): Boolean {
-        val token = x.request.cookie(AccessControl.SESSION_COOKIE)
-        authenticate(x) ?: return respond(x, unauthorized(), keepAlive = false)
+        // An <img> cannot send headers: an embedded viewer puts its token in the query string.
+        val token = sessionToken(x) ?: x.request.queryParameter("session")
+        if (access.authenticate(token, x.remote) == null) return respond(x, unauthorized(), keepAlive = false)
         if (!options.mjpegAvailable) return respond(x, error(404), keepAlive = false)
         val site = x.request.header("sec-fetch-site")
         if (site != null && site != "same-origin") return respond(x, error(403), keepAlive = false)
@@ -590,8 +623,21 @@ class WebCamServer(
         null
     }
 
-    private fun authenticate(x: Exchange): AccessControl.Session? =
-        access.authenticate(x.request.cookie(AccessControl.SESSION_COOKIE), x.remote)
+    private fun authenticate(x: Exchange): AccessControl.Session? = access.authenticate(sessionToken(x), x.remote)
+
+    /** The session cookie, or the header of a viewer embedded in LinkDock. */
+    private fun sessionToken(x: Exchange): String? =
+        x.request.cookie(AccessControl.SESSION_COOKIE) ?: x.request.header(SESSION_HEADER)
+
+    /**
+     * The origin allowed to embed this response: the page that asked for it (Referer), if
+     * [Options.embedder] allows it; otherwise null (nobody may embed it).
+     */
+    private fun embedderOf(request: HttpRequest?): String? {
+        val referer = request?.header("referer") ?: return null
+        val origin = ORIGIN.find(referer)?.value?.lowercase() ?: return null
+        return origin.takeIf { options.embedder(it) }
+    }
 
     private fun validAuthority(request: HttpRequest, local: InetAddress): String? {
         val host = request.header("host") ?: return null
@@ -678,25 +724,25 @@ class WebCamServer(
     private fun busy(): HttpResponse = HttpResponse(503).header("Retry-After", "10").json(Json.obj("error" to Json.quote("busy")))
 
     private fun respond(x: Exchange, response: HttpResponse, keepAlive: Boolean = true): Boolean {
-        addSecurityHeaders(response, x.authority)
+        addSecurityHeaders(response, x.authority, embedderOf(x.request))
         val keep = keepAlive && x.request.keepAlive && running.get()
         response.writeTo(x.output, keep)
         return keep
     }
 
-    private fun addSecurityHeaders(response: HttpResponse, authority: String?) {
-        for ((k, v) in securityHeaderList(authority)) response.header(k, v)
+    private fun addSecurityHeaders(response: HttpResponse, authority: String?, embedder: String? = null) {
+        for ((k, v) in securityHeaderList(authority, embedder)) response.header(k, v)
     }
 
-    private fun securityHeaderList(authority: String?): List<Pair<String, String>> {
+    /** [embedder]: the one page allowed to show this response inside its own (LinkDock), or null for none. */
+    private fun securityHeaderList(authority: String?, embedder: String? = null): List<Pair<String, String>> {
         val connect = if (authority != null) "'self' wss://$authority" else "'self'"
         return listOf(
             "Content-Security-Policy" to "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; " +
-                "connect-src $connect; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+                "connect-src $connect; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors ${embedder ?: "'none'"}",
             "Cache-Control" to "no-store",
             "Pragma" to "no-cache",
             "X-Content-Type-Options" to "nosniff",
-            "X-Frame-Options" to "DENY",
             "Referrer-Policy" to "no-referrer",
             "Cross-Origin-Opener-Policy" to "same-origin",
             "Cross-Origin-Resource-Policy" to "same-origin",
@@ -717,5 +763,25 @@ class WebCamServer(
         const val KEEP_ALIVE_TIMEOUT_MS = 15_000
         const val WS_IDLE_TIMEOUT_MS = 30_000
         const val MAX_REQUESTS_PER_CONNECTION = 100
+
+        /** Login/pairing request header of a viewer embedded in LinkDock: answer with the token, not a cookie. */
+        const val EMBEDDED_HEADER = "x-awc-embedded"
+        /** Request header carrying an embedded viewer's session token. */
+        const val SESSION_HEADER = "x-awc-session"
+        /** WebSocket subprotocol of an embedded viewer; it offers its token as "awc-session.<token>". */
+        const val WS_PROTOCOL = "awc"
+        const val WS_SESSION_PREFIX = "awc-session."
+        private val ORIGIN = Regex("^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(?=/|$)")
+
+        /**
+         * SHA-256 of the web address of LinkDock, the owner's app that shows several LAN apps side by
+         * side and the only page allowed to embed the viewer. Only the hash is written here, so this
+         * public code does not name where the owner hosts it.
+         */
+        private const val LINKDOCK_ORIGIN_SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+        fun isLinkDock(origin: String): Boolean =
+            MessageDigest.getInstance("SHA-256").digest(origin.toByteArray(Charsets.UTF_8))
+                .joinToString("") { String.format("%02x", it) } == LINKDOCK_ORIGIN_SHA256
     }
 }

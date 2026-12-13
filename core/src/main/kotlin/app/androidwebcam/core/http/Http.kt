@@ -15,8 +15,19 @@ class HttpRequest(
     /** Header names are lower-case. */
     val headers: Map<String, String>,
     val body: ByteArray,
+    /** Query string without "?" (empty when there is none). */
+    val query: String = "",
 ) {
     fun header(name: String): String? = headers[name.lowercase()]
+
+    /** First value of query parameter [name] (no percent-decoding: only plain tokens are expected). */
+    fun queryParameter(name: String): String? {
+        for (part in query.split('&')) {
+            val idx = part.indexOf('=')
+            if (idx > 0 && part.substring(0, idx) == name) return part.substring(idx + 1)
+        }
+        return null
+    }
 
     val keepAlive: Boolean
         get() {
@@ -66,6 +77,7 @@ object HttpParser {
         if (!target.startsWith("/") || target.length > 1024) throw HttpException(400, "bad target")
         if (target.any { it.code < 0x21 || it.code > 0x7E }) throw HttpException(400, "bad target characters")
         val path = target.substringBefore('?').substringBefore('#')
+        val query = target.substringBefore('#').substringAfter('?', "")
 
         val headers = LinkedHashMap<String, String>()
         var total = 0
@@ -102,7 +114,7 @@ object HttpParser {
         if (length > MAX_BODY) throw HttpException(413, "body too large")
         val body = ByteArray(length)
         readFully(input, body)
-        return HttpRequest(method, path, version, headers, body)
+        return HttpRequest(method, path, version, headers, body, query)
     }
 
     /** Starts counting at the first received byte. */

@@ -37,6 +37,10 @@ data class StreamState(
     val accessCode: String? = null,
     val pairingToken: String? = null,
     val fingerprint: String? = null,
+    /** SHA-256 of the phone's LAN CA certificate (installed once on an iPhone/iPad), or null if self-signed. */
+    val caFingerprint: String? = null,
+    /** Name of that CA as the iPhone/iPad lists it, or null. */
+    val caName: String? = null,
     val hardwareKey: Boolean = false,
     val viewers: List<WebCamServer.Viewer> = emptyList(),
     val maxViewers: Int = 4,

@@ -44,6 +44,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -124,6 +125,7 @@ fun MainScreen(
             ErrorCard(state)
             if (state.phase == Phase.RUNNING) {
                 ConnectionCard(state)
+                IphoneCard(state)
                 ViewersCard(state)
                 ControlsCard(state)
             }
@@ -326,6 +328,40 @@ private fun ConnectionCard(state: StreamState) {
             style = MaterialTheme.typography.bodySmall,
             color = if (state.hardwareKey) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.error,
         )
+    }
+}
+
+/**
+ * Installing the phone's LAN CA on an iPhone/iPad, once, so that LinkDock can show the viewer
+ * inside its own page there (Safari offers no "continue anyway" for an embedded page).
+ */
+@Composable
+private fun IphoneCard(state: StreamState) {
+    val caFingerprint = state.caFingerprint ?: return
+    val endpoint = state.endpoints.firstOrNull() ?: return
+    var open by rememberSaveable { mutableStateOf(false) }
+    InfoCard(stringResource(R.string.section_iphone)) {
+        Text(stringResource(R.string.iphone_steps, state.caName ?: ""), style = MaterialTheme.typography.bodyMedium)
+        if (open) {
+            val link = "https://${endpoint.address.hostAddress}:${state.port}/ca.mobileconfig"
+            val qr = remember(link) { QrCode.render(link) }
+            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Image(
+                    bitmap = qr,
+                    contentDescription = stringResource(R.string.section_iphone),
+                    filterQuality = FilterQuality.None,
+                    modifier = Modifier.size(200.dp).background(Color.White),
+                )
+            }
+            Text(stringResource(R.string.label_ca_fingerprint), style = MaterialTheme.typography.labelLarge)
+            SelectionContainer {
+                Text(caFingerprint.chunked(48).joinToString("\n"), fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+            }
+        }
+        Text(stringResource(R.string.iphone_note), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+        OutlinedButton(onClick = { open = !open }, modifier = Modifier.fillMaxWidth()) {
+            Text(stringResource(if (open) R.string.action_hide_code else R.string.action_show_code))
+        }
     }
 }
 

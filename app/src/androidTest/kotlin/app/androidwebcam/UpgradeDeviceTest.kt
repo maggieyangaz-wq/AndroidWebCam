@@ -71,11 +71,15 @@ class UpgradeDeviceTest {
         assertTrue("in-place update, not a fresh install", info.lastUpdateTime > info.firstInstallTime)
         assertEquals("settings survive the update", EXPECTED_SETTINGS, SettingsStore(context).load())
         val fingerprint = streamOnce()
-        assertEquals("TLS certificate survives the update", args.getString("expectedFingerprint"), fingerprint)
+        assertEquals("TLS certificate and LAN CA survive the update", args.getString("expectedFingerprint"), fingerprint)
         println("AWC-TEST upgrade verify: versionCode ${info.longVersionCode}, settings and fingerprint kept")
     }
 
-    /** Starts streaming from the foreground, checks that HTTPS answers, stops; returns the fingerprint. */
+    /**
+     * Starts streaming from the foreground, checks that HTTPS answers, stops; returns the
+     * certificate's fingerprint followed by the LAN CA's (an iPhone/iPad that trusts the CA must
+     * keep trusting the phone after an update).
+     */
     private fun streamOnce(): String {
         val activity = launchMainActivity(t(60_000))
         try {
@@ -84,6 +88,7 @@ class UpgradeDeviceTest {
                 it.phase == Phase.RUNNING && it.endpoints.isNotEmpty() && it.fingerprint != null
             }
             assertTrue("TLS key must live in the Android Keystore", state.hardwareKey)
+            assertTrue("certificate issued by the LAN CA", state.caFingerprint != null)
             val host = state.endpoints.first().address.hostAddress!!
             val socket = pinnedContext(state.fingerprint!!).socketFactory.createSocket() as SSLSocket
             socket.use { s ->
@@ -95,7 +100,7 @@ class UpgradeDeviceTest {
                 val status = BufferedReader(InputStreamReader(s.inputStream)).readLine() ?: ""
                 assertTrue("viewer page must load: $status", status.startsWith("HTTP/1.1 200"))
             }
-            return state.fingerprint!!
+            return state.fingerprint!! + ":" + state.caFingerprint!!
         } finally {
             StreamingService.stop(context)
             waitFor(t(20_000)) { it.phase == Phase.IDLE }
