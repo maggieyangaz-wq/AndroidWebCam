@@ -184,6 +184,8 @@ class StreamSession(
                     accessCode = ac.displayCode,
                     pairingToken = ac.issuePairingToken(),
                     fingerprint = identity.fingerprintSha256,
+                    caFingerprint = identity.caFingerprintSha256,
+                    caName = identity.caName,
                     hardwareKey = identity.hardwareBacked,
                     maxViewers = 4,
                     streamFps = settings.fps,
@@ -322,7 +324,7 @@ class StreamSession(
                 // New LAN address (e.g. another Wi-Fi): re-issue the certificate with the same hardware key.
                 val refreshed = identityStore.refreshFor(km.identity, endpoints.map { it.address }) ?: return@execute
                 km.identity = refreshed
-                StreamController.update { it.copy(fingerprint = refreshed.fingerprintSha256, hardwareKey = refreshed.hardwareBacked) }
+                StreamController.update { it.copy(fingerprint = refreshed.fingerprintSha256, caFingerprint = refreshed.caFingerprintSha256, caName = refreshed.caName, hardwareKey = refreshed.hardwareBacked) }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
             // session is shutting down

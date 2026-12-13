@@ -13,15 +13,29 @@ import java.util.Base64
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.X509ExtendedKeyManager
 
-/** TLS server identity: an EC private key (ideally hardware-backed) plus its certificate. */
+/**
+ * TLS server identity: an EC private key (ideally hardware-backed) plus its certificate, and the
+ * phone's LAN CA ([LanCertificateAuthority]) when the certificate was issued by it.
+ */
 class ServerIdentity(
     val privateKey: PrivateKey,
     val certificate: X509Certificate,
     /** True when the private key lives in the Android Keystore (TEE) and cannot be exported. */
     val hardwareBacked: Boolean,
+    /** The LAN CA that issued [certificate]; null for a self-signed certificate. */
+    val issuer: X509Certificate? = null,
 ) {
+    /** What the server presents in the TLS handshake: the certificate, then its CA (if any). */
+    val chain: Array<X509Certificate> = listOfNotNull(certificate, issuer).toTypedArray()
+
     /** SHA-256 over the DER certificate, as shown by browsers' certificate viewers. */
     val fingerprintSha256: String = fingerprint(certificate.encoded)
+
+    /** SHA-256 of the LAN CA certificate (shown when installing it on an iPhone/iPad), or null. */
+    val caFingerprintSha256: String? = issuer?.let { fingerprint(it.encoded) }
+
+    /** Common name of the LAN CA (how an iPhone/iPad lists it), or null. */
+    val caName: String? = issuer?.subjectX500Principal?.name?.substringAfter("CN=")?.substringBefore(',')
 
     /**
      * Public-key pin ("sha256/" + base64 of SHA-256 over the SubjectPublicKeyInfo exactly as encoded
@@ -112,7 +126,7 @@ class IdentityKeyManager(initial: ServerIdentity) : X509ExtendedKeyManager() {
     override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?): String? = aliasFor(keyType)
     override fun chooseEngineServerAlias(keyType: String?, issuers: Array<out Principal>?, engine: SSLEngine?): String? = aliasFor(keyType)
     override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? = arrayOf(aliasFor(keyType))
-    override fun getCertificateChain(alias: String?): Array<X509Certificate>? = if (alias == ALIAS) arrayOf(identity.certificate) else null
+    override fun getCertificateChain(alias: String?): Array<X509Certificate>? = if (alias == ALIAS) identity.chain.clone() else null
     override fun getPrivateKey(alias: String?): PrivateKey? = if (alias == ALIAS) identity.privateKey else null
 
     // This is a server-only key manager: never offer client certificates.

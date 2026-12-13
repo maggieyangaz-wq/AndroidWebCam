@@ -44,6 +44,7 @@ internal object Der {
     fun boolean(value: Boolean): ByteArray = tlv(0x01, byteArrayOf(if (value) 0xFF.toByte() else 0))
     fun octetString(content: ByteArray): ByteArray = tlv(0x04, content)
     fun utf8String(value: String): ByteArray = tlv(0x0C, value.toByteArray(Charsets.UTF_8))
+    fun ia5String(value: String): ByteArray = tlv(0x16, value.toByteArray(Charsets.US_ASCII))
 
     /** BIT STRING with [unusedBits] padding bits in the last octet. */
     fun bitString(content: ByteArray, unusedBits: Int = 0): ByteArray =

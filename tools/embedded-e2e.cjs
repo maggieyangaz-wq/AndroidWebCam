@@ -1,0 +1,171 @@
+// End-to-end test of the viewer inside LinkDock (the owner's multi-app page), against
+// `./gradlew :core:devServer`, which lets https://dock.test embed it.
+// Usage: node tools/embedded-e2e.cjs <port> <info.json written by devServer> <screenshot dir>
+// Requires Playwright with Chromium (not part of the Gradle build).
+//
+// The pages of dock.test and evil.test are served by Playwright itself (no server needed). As in
+// Safari, the viewer's session cookie never reaches an embedded viewer (cross-site frame), so it
+// must log in with the token it keeps itself.
+'use strict';
+const { chromium } = require('playwright');
+const fs = require('fs');
+const path = require('path');
+
+const [port, infoPath, outDir] = process.argv.slice(2);
+const info = JSON.parse(fs.readFileSync(infoPath, 'utf8'));
+const base = `https://127.0.0.1:${port}`;
+const results = [];
+
+function check(name, ok, detail) {
+  results.push({ name, ok: !!ok });
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`);
+}
+
+/** A page of [site] that embeds the viewer and records the messages it receives. */
+function dockPage(src) {
+  return `<!doctype html><meta charset="utf-8"><title>dock</title>
+<style>body{margin:0;background:#111}iframe{border:0;width:960px;height:600px}</style>
+<iframe id="app" src="${src}" allow="fullscreen; autoplay" referrerpolicy="origin"></iframe>
+<script>
+  window.messages = [];
+  addEventListener('message', (e) => window.messages.push({ origin: e.origin, data: e.data }));
+</script>`;
+}
+
+async function newContext(browser, options = {}) {
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1000, height: 640 }, ...options });
+  // Chrome asks before a public site may reach the local network (Safari does not): allow it here.
+  await context.grantPermissions(['local-network-access']).catch(() => {});
+  const problems = [];
+  for (const site of ['https://dock.test', 'https://evil.test']) {
+    await context.route(site + '/**', (route) => route.fulfill({ contentType: 'text/html', body: dockPage(base + '/') }));
+  }
+  context.on('page', (page) => {
+    page.on('console', (m) => { if (/Content Security Policy|Refused to|Uncaught/i.test(m.text())) problems.push(m.text()); });
+    page.on('pageerror', (e) => problems.push('pageerror: ' + e.message));
+  });
+  return { context, problems };
+}
+
+async function appFrame(page) {
+  const handle = await page.waitForSelector('#app');
+  for (let i = 0; i < 100; i++) {
+    const frame = await handle.contentFrame();
+    if (frame && frame.url().startsWith(base)) return frame;
+    await page.waitForTimeout(100);
+  }
+  return null;
+}
+
+async function waitForPicture(frame) {
+  const handle = await frame.waitForFunction(() => {
+    const canvas = document.getElementById('canvas');
+    const img = document.getElementById('mjpeg');
+    if (!img.hidden && img.naturalWidth > 0) return 'mjpeg';
+    if (!canvas.hidden && canvas.width > 300) {
+      const d = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+      let sum = 0;
+      for (let i = 0; i < d.length; i += 4000) sum += d[i] + d[i + 1] + d[i + 2];
+      if (sum > 0) return 'h264';
+    }
+    return false;
+  }, null, { timeout: 20000 });
+  return handle.jsonValue();
+}
+
+async function messages(page) {
+  return page.evaluate(() => window.messages.filter((m) => m.data && m.data.type === 'linkdock-app'));
+}
+
+(async () => {
+  const browser = await chromium.launch();
+  try {
+    // 1. Log in inside the dock page with the access code; the picture plays.
+    {
+      const { context, problems } = await newContext(browser);
+      const page = await context.newPage();
+      await page.goto('https://dock.test/');
+      const frame = await appFrame(page);
+      check('dock.test may embed the viewer', !!frame);
+      await frame.waitForSelector('#login:not([hidden])', { timeout: 10000 });
+      await page.waitForFunction(() => window.messages.some((m) => m.data && m.data.state === 'login'), null, { timeout: 5000 });
+      const login = (await messages(page)).find((m) => m.data.state === 'login');
+      check('the viewer tells the dock it waits for the access code', login && login.origin === base && login.data.app === 'androidwebcam',
+        JSON.stringify(login));
+
+      // The premise: the normal cookie login does not survive in a cross-site frame.
+      const cookieLogin = await frame.evaluate(async (code) => {
+        const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }), credentials: 'same-origin' });
+        const s = await fetch('/api/status', { credentials: 'same-origin' });
+        return [r.status, s.status];
+      }, info.code);
+      check('a session cookie is useless inside the dock page', cookieLogin[0] === 204 && cookieLogin[1] === 401, JSON.stringify(cookieLogin));
+
+      await frame.fill('#code', info.code);
+      await frame.click('#btn-connect');
+      await frame.waitForSelector('#viewer:not([hidden])', { timeout: 10000 });
+      const mode = await waitForPicture(frame);
+      check('embedded viewer shows the H.264 picture', mode === 'h264', mode);
+      await page.waitForFunction(() => window.messages.some((m) => m.data && m.data.state === 'live'), null, { timeout: 5000 });
+      check('the viewer tells the dock it is live', true);
+      const stored = await frame.evaluate(() => sessionStorage.getItem('awc-session'));
+      check('the token stays in this tab only (sessionStorage)', typeof stored === 'string' && stored.length === 43);
+      const cookies = await context.cookies(base);
+      check('no cookie was kept for the embedded viewer', cookies.length === 0, JSON.stringify(cookies.map((c) => c.name)));
+      if (outDir) await page.screenshot({ path: path.join(outDir, 'embedded-viewer.png') });
+
+      // The dock reloads the app (as LinkDock's "retry" does): still logged in, picture again.
+      await page.evaluate(() => { const f = document.getElementById('app'); f.src = f.src; });
+      await page.waitForTimeout(500);
+      const again = await appFrame(page);
+      await again.waitForSelector('#viewer:not([hidden])', { timeout: 10000 });
+      check('after a reload the embedded viewer is still logged in', (await waitForPicture(again)) === 'h264');
+
+      // Logging out ends the token.
+      await again.click('#btn-logout');
+      await again.waitForSelector('#login:not([hidden])', { timeout: 10000 });
+      const afterLogout = await again.evaluate(async (token) => (await fetch('/api/status', { headers: { 'X-AWC-Session': token } })).status, stored);
+      check('logout ends the embedded session', afterLogout === 401, String(afterLogout));
+      check('no CSP violations or script errors in the dock page', problems.length === 0, problems.join(' | '));
+      await context.close();
+    }
+
+    // 2. Compatibility mode (no WebSocket): MJPEG with the token in the query string.
+    {
+      const { context } = await newContext(browser);
+      await context.addInitScript(() => { window.WebSocket = function () { throw new Error('blocked for the test'); }; });
+      const page = await context.newPage();
+      await page.goto('https://dock.test/');
+      const frame = await appFrame(page);
+      await frame.waitForSelector('#login:not([hidden])', { timeout: 10000 });
+      await frame.fill('#code', info.code);
+      await frame.click('#btn-connect');
+      await frame.waitForSelector('#viewer:not([hidden])', { timeout: 10000 });
+      check('embedded viewer falls back to MJPEG', (await waitForPicture(frame)) === 'mjpeg');
+      await context.close();
+    }
+
+    // 3. Any other site is refused (frame-ancestors).
+    {
+      const { context } = await newContext(browser);
+      const page = await context.newPage();
+      const blocked = [];
+      page.on('console', (m) => { if (/frame-ancestors|Refused to frame/i.test(m.text())) blocked.push(m.text()); });
+      await page.goto('https://evil.test/');
+      await page.waitForTimeout(2500);
+      const frameHandle = await page.$('#app');
+      const frame = await frameHandle.contentFrame();
+      const loaded = frame ? await frame.evaluate(() => !!document.getElementById('login')).catch(() => false) : false;
+      check('another site cannot embed the viewer', !loaded && (await messages(page)).length === 0, blocked[0] || '');
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+  }
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n${results.length - failed.length}/${results.length} embedded checks passed`);
+  process.exit(failed.length ? 1 : 0);
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

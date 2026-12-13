@@ -33,5 +33,6 @@ if [ ! -s "$WORK/info.json" ]; then
   cat "$WORK/server.log"
   exit 1
 fi
+node tools/embedded-e2e.cjs "$PORT" "$WORK/info.json" "${SCREENSHOT_DIR:-$WORK}"
 node tools/viewer-e2e.cjs "$PORT" "$WORK/info.json" "${SCREENSHOT_DIR:-$WORK}"
 node tools/ai-bridge-e2e.mjs "$PORT" "$WORK/info.json" "${SCREENSHOT_DIR:-$WORK}"

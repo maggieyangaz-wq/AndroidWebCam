@@ -1,5 +1,6 @@
 'use strict';
-// Android WebCam viewer. No external resources, no inline code (strict CSP), no storage.
+// Android WebCam viewer. No external resources, no inline code (strict CSP), no storage
+// (except inside LinkDock: the session token, for this tab only; see below).
 (function () {
   const zh = (navigator.language || '').toLowerCase().startsWith('zh');
   const STRINGS = {
@@ -212,10 +213,63 @@
     setTimeout(() => el.remove(), 5000);
   }
 
+  // ------------------------------------------------------------- inside LinkDock
+
+  // LinkDock (the owner's app that shows several LAN apps side by side) may show this page inside
+  // its own page; the phone allows only LinkDock to do so. Safari keeps no cookies for an embedded
+  // page, so there the page keeps its session token itself (sessionStorage: this tab only) and sends
+  // it in a header. It also tells LinkDock that it loaded: LinkDock cannot see a failed load.
+  const EMBEDDED = (() => { try { return window.top !== window.self; } catch (e) { return true; } })();
+  const SESSION_KEY = 'awc-session';
+  let embeddedToken = null;
+  if (EMBEDDED) { try { embeddedToken = sessionStorage.getItem(SESSION_KEY); } catch (e) { /* storage blocked */ } }
+
+  function saveSession(token) {
+    embeddedToken = token;
+    try {
+      if (token) sessionStorage.setItem(SESSION_KEY, token);
+      else sessionStorage.removeItem(SESSION_KEY);
+    } catch (e) { /* storage blocked: the token lives until the page closes */ }
+  }
+
+  function sessionHeaders() {
+    return EMBEDDED && embeddedToken ? { 'X-AWC-Session': embeddedToken } : {};
+  }
+
+  function sessionQuery() {
+    return EMBEDDED && embeddedToken ? '&session=' + encodeURIComponent(embeddedToken) : '';
+  }
+
+  /** Tells LinkDock (the embedding page, and only it) whether this page waits for login or shows the picture. */
+  function tellDock(state) {
+    if (!EMBEDDED) return;
+    let origin = null;
+    try {
+      if (location.ancestorOrigins && location.ancestorOrigins.length) origin = location.ancestorOrigins[0];
+      else if (document.referrer) origin = new URL(document.referrer).origin;
+      if (origin) window.parent.postMessage({ type: 'linkdock-app', app: 'androidwebcam', state }, origin);
+    } catch (e) { /* not reachable: LinkDock shows its own hint */ }
+  }
+
+  /** True if [r] answers a successful login or pairing (inside LinkDock it carries the token). */
+  async function loginSucceeded(r) {
+    if (r.status === 204) return true;
+    if (r.status !== 200 || !EMBEDDED) return false;
+    try {
+      const info = await r.json();
+      if (typeof info.session !== 'string' || !info.session) return false;
+      saveSession(info.session);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function post(path, body) {
+    const login = path === '/api/login' || path === '/api/pair';
     return fetch(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: Object.assign({ 'Content-Type': 'application/json' }, sessionHeaders(), EMBEDDED && login ? { 'X-AWC-Embedded': '1' } : {}),
       body: JSON.stringify(body),
       credentials: 'same-origin',
       cache: 'no-store',
@@ -229,12 +283,14 @@
     $('ai-panel').hidden = true;
     $('viewer').hidden = true;
     $('login').hidden = false;
+    if (EMBEDDED) saveSession(null);
+    tellDock('login');
     $('login-error').textContent = message || '';
     $('code').focus();
   }
 
   async function handleLoginResponse(r) {
-    if (r.status === 204) {
+    if (await loginSucceeded(r)) {
       $('code').value = '';
       startViewer();
       return;
@@ -301,7 +357,7 @@
     try {
       if (pairToken) {
         const r = await post('/api/pair', { token: pairToken });
-        if (r.status === 204) { startViewer(); return; }
+        if (await loginSucceeded(r)) { startViewer(); return; }
         if (r.status !== 401) { await handleLoginResponse(r); showLogin($('login-error').textContent); return; }
       }
       const status = await fetchStatus();
@@ -322,6 +378,7 @@
     viewerGeneration++; // retries scheduled for an earlier viewer are dropped
     $('login').hidden = true;
     $('viewer').hidden = false;
+    tellDock('live');
     stopped = false;
     retry = 0;
     lastHeard = Date.now();
@@ -376,7 +433,7 @@
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), REQUEST_TIMEOUT_MS);
     try {
-      return await fetch('/api/status', { cache: 'no-store', credentials: 'same-origin', signal: abort.signal });
+      return await fetch('/api/status', { cache: 'no-store', credentials: 'same-origin', headers: sessionHeaders(), signal: abort.signal });
     } finally {
       clearTimeout(timer);
     }
@@ -483,7 +540,9 @@
     let opened = false;
     let socket;
     try {
-      socket = new WebSocket('wss://' + location.host + '/ws');
+      const url = 'wss://' + location.host + '/ws';
+      // Inside LinkDock the token goes along as a subprotocol (a WebSocket cannot carry headers).
+      socket = EMBEDDED && embeddedToken ? new WebSocket(url, ['awc', 'awc-session.' + embeddedToken]) : new WebSocket(url);
     } catch (e) {
       fallbackToMjpeg();
       return;
@@ -773,9 +832,9 @@
       if (stopped || mode !== 'mjpeg') return;
       if (reason === 'auth') { showLogin(t('sessionEnded')); return; }
       if (reason === 'network') { signalLost(); return; }
-      scheduleRetry(reason, () => { if (!stopped && mode === 'mjpeg') img.src = '/mjpeg?t=' + Date.now(); });
+      scheduleRetry(reason, () => { if (!stopped && mode === 'mjpeg') img.src = '/mjpeg?t=' + Date.now() + sessionQuery(); });
     };
-    img.src = '/mjpeg?t=' + Date.now();
+    img.src = '/mjpeg?t=' + Date.now() + sessionQuery();
     if (announce) toast(t('compat'));
   }
 
@@ -1416,7 +1475,7 @@
 
   async function openAiPanel() {
     try {
-      const r = await fetch('/api/status', { cache: 'no-store', credentials: 'same-origin' });
+      const r = await fetch('/api/status', { cache: 'no-store', credentials: 'same-origin', headers: sessionHeaders() });
       if (r.status === 401) { showLogin(t('sessionEnded')); return; }
       aiInfo = await r.json();
     } catch (e) {
@@ -1534,7 +1593,7 @@
 
   async function logout() {
     stopStreaming();
-    try { await fetch('/api/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store' }); } catch (e) { /* ignore */ }
+    try { await fetch('/api/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: sessionHeaders() }); } catch (e) { /* ignore */ }
     showLogin('');
   }
 

@@ -52,6 +52,12 @@
     <string name="battery_button">允许</string>
 
     <string name="section_privacy">安全与隐私</string>
+    <string name="section_iphone">在 iPhone/iPad 的 LinkDock 里打开</string>
+    <string name="iphone_steps">iPhone/iPad 上的 LinkDock 要先信任这台手机，才能把画面和其他应用放在一起显示。每台 iPhone/iPad 只需做一次：\n1. 用 iPhone/iPad 的相机扫下面的二维码，在 Safari 里打开。Safari 会提示证书：点「显示详细信息」，再点「访问此网站」。\n2. 点「允许」下载。打开「设置」，点「已下载描述文件」，再点「安装」。\n3. 打开「设置 › 通用 › 关于本机 › 证书信任设置」，打开「%1$s」的完全信任。</string>
+    <string name="iphone_note">这个证书只对局域网地址有效，不能用来冒充任何网站。换 Wi-Fi、换地址都不用重装。</string>
+    <string name="label_ca_fingerprint">局域网证书指纹（SHA-256）</string>
+    <string name="action_show_code">显示二维码</string>
+    <string name="action_hide_code">收起二维码</string>
     <string name="privacy_points">• 声音只给局域网里的实时观看者：只在有人观看实时画面时才使用麦克风（设置里的“声音”，可以关闭）；AI 和云端中转站永远拿不到声音。手机不录像、不保存任何内容（观看页面的截图和录像只保存在观看设备上）。\n• 仅限局域网（Wi-Fi、热点、USB 网络共享），拒绝来自移动数据或 VPN 的连接。没有云端、没有账号、没有统计、没有广告。\n• TLS 1.3 加密，每次推流都更换访问码，登录有频率限制，会话绑定观看者 IP。\n• 后置摄像头画面永不镜像。\n• 禁止截屏和录屏本应用。</string>
 
     <string name="error_camera_permission">需要相机权限才能推流。</string>
