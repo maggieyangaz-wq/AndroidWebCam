@@ -61,10 +61,10 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           ls -l /dev/kvm
 
-      - name: Install test tools (ffmpeg, emulator libraries, Playwright + Chromium)
+      - name: Install test tools (ffmpeg, emulator libraries, GnuTLS certtool, Playwright + Chromium)
         run: |
           sudo apt-get -o Acquire::Retries=5 update -q
-          sudo apt-get -o Acquire::Retries=5 install -y -q ffmpeg fonts-dejavu-core libpulse0 libnss3 > /dev/null
+          sudo apt-get -o Acquire::Retries=5 install -y -q ffmpeg fonts-dejavu-core libpulse0 libnss3 gnutls-bin > /dev/null
           tools/retry-download.sh npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/pw" playwright@1 > /dev/null
           tools/retry-download.sh "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium > /dev/null
           echo "NODE_PATH=$RUNNER_TEMP/pw/node_modules" >> "$GITHUB_ENV"
