@@ -72,6 +72,34 @@ class LinkDockEmbeddingTest {
         }
     }
 
+    /** GnuTLS (WebKitGTK uses it) checks the subject's common name against DNS name constraints. */
+    private fun gnutlsAccepts(leaf: X509Certificate, ca: X509Certificate): Boolean {
+        val dir = java.nio.file.Files.createTempDirectory("awc-gnutls").toFile()
+        try {
+            fun pem(c: X509Certificate) = "-----BEGIN CERTIFICATE-----\n" +
+                Base64.getMimeEncoder(64, "\n".toByteArray()).encodeToString(c.encoded) + "\n-----END CERTIFICATE-----\n"
+            java.io.File(dir, "ca.pem").writeText(pem(ca))
+            java.io.File(dir, "chain.pem").writeText(pem(leaf) + pem(ca))
+            val process = ProcessBuilder("certtool", "--verify", "--load-ca-certificate", "ca.pem", "--infile", "chain.pem")
+                .directory(dir).redirectErrorStream(true).start()
+            val output = process.inputStream.bufferedReader().readText()
+            return process.waitFor() == 0 && output.contains("Chain verification output: Verified")
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun serverCertificateHasEmptySubjectAndCriticalSan() {
+        val ca = newCa()
+        val leaf = LanCertificateAuthority.issueServerCertificate(ecKeyPair().public, ca.certificate, ca.signer, listOf(lan))
+        assertEquals("", leaf.subjectX500Principal.name)
+        assertTrue(leaf.criticalExtensionOIDs.contains("2.5.29.17"))
+        assertTrue(LanCertificateAuthority.hasCurrentLayout(leaf))
+        assumeTrue("GnuTLS certtool is needed for this check", runCatching { ProcessBuilder("certtool", "--version").start().waitFor() == 0 }.getOrDefault(false))
+        assertTrue("GnuTLS must trust the chain", gnutlsAccepts(leaf, ca.certificate))
+    }
+
     @Test
     fun caIsNameConstrainedToTheLan() {
         val ca = newCa()

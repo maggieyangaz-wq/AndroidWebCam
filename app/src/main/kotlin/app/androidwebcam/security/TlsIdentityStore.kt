@@ -81,7 +81,9 @@ class TlsIdentityStore(context: Context, private val logger: Logger) {
         var identity = stored?.let { ServerIdentity(privateKey, it, hardwareBacked = true, issuer = storedIssuer) }
         // A self-signed certificate (older versions, or no LAN address yet) is replaced once the CA can issue one.
         val wantsCa = ca != null && storedIssuer == null && addresses.any(NetworkAddresses::isLanIpv4)
-        if (identity == null || identity.expiresWithin(RENEW_BEFORE) || !identity.coversAll(addresses) || wantsCa) {
+        // 1.8.0 issued certificates with a common name that some verifiers reject (see LanCertificateAuthority.issue).
+        val oldLayout = stored != null && storedIssuer != null && !LanCertificateAuthority.hasCurrentLayout(stored)
+        if (identity == null || identity.expiresWithin(RENEW_BEFORE) || !identity.coversAll(addresses) || wantsCa || oldLayout) {
             // Keep previously used LAN addresses so switching networks does not change the certificate each time.
             val previous = stored?.let { ServerIdentity.subjectAltIps(it) }.orEmpty().mapNotNull { runCatching { InetAddress.getByName(it) }.getOrNull() }
             val sans = (addresses + previous).distinct().filter(NetworkAddresses::isLanIpv4).take(MAX_SAN_ADDRESSES)

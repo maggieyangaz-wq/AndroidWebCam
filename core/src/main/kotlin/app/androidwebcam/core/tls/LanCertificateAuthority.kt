@@ -29,6 +29,9 @@ object LanCertificateAuthority {
     const val COMMON_NAME_PREFIX = "Android WebCam LAN CA"
     val CA_VALIDITY: Duration = Duration.ofDays(3650)
 
+    /** An empty distinguished name (an empty SEQUENCE). */
+    private val EMPTY_NAME: ByteArray = Der.sequence()
+
     /** iPAddress subtrees (address, mask): the same ranges as [NetworkAddresses.isLanIpv4]. */
     private val PERMITTED_IPV4 = listOf(
         byteArrayOf(10, 0, 0, 0) to byteArrayOf(-1, 0, 0, 0),
@@ -59,6 +62,12 @@ object LanCertificateAuthority {
     fun isLanCa(ca: X509Certificate): Boolean =
         ca.basicConstraints >= 0 && ca.subjectX500Principal == ca.issuerX500Principal &&
             ca.subjectX500Principal.name.contains(COMMON_NAME_PREFIX) && ca.getExtensionValue(OID_NAME_CONSTRAINTS) != null
+
+    /**
+     * True if a server certificate this CA issued has today's layout (empty subject). Certificates
+     * issued by 1.8.0 carry "CN=Android WebCam" and are issued again.
+     */
+    fun hasCurrentLayout(certificate: X509Certificate): Boolean = certificate.subjectX500Principal.encoded.contentEquals(EMPTY_NAME)
 
     /** True if [certificate] was issued by [ca] (signature checked). */
     fun issuedBy(certificate: X509Certificate, ca: X509Certificate): Boolean = try {
@@ -130,12 +139,15 @@ object LanCertificateAuthority {
             // digitalSignature only: bit 0 set, 7 unused bits.
             extension(OID_KEY_USAGE, critical = true, value = Der.bitString(byteArrayOf(0x80.toByte()), unusedBits = 7)),
             extension(OID_EXT_KEY_USAGE, critical = false, value = Der.sequence(Der.oid(OID_SERVER_AUTH))),
-            extension(OID_SUBJECT_ALT_NAME, critical = false, value = Der.sequence(*altNames.toTypedArray())),
+            // Critical: the subject is empty (RFC 5280 4.2.1.6).
+            extension(OID_SUBJECT_ALT_NAME, critical = true, value = Der.sequence(*altNames.toTypedArray())),
             extension(OID_SUBJECT_KEY_ID, critical = false, value = Der.octetString(keyIdentifier(publicKey))),
             extension(OID_AUTHORITY_KEY_ID, critical = false, value = Der.sequence(Der.implicitPrimitive(0, keyIdentifier(ca.publicKey)))),
         )
         val issuer = ca.subjectX500Principal.encoded
-        return build(publicKey, issuer, name(SelfSignedCertificate.COMMON_NAME), notBefore, notAfter, extensions, caSigner, ca.publicKey, random)
+        // Empty subject (1.8.1): with "CN=Android WebCam" some verifiers (GnuTLS, Firefox's NSS) check the common
+        // name against the CA's DNS name constraint (only ".invalid"), find it outside and reject the whole chain.
+        return build(publicKey, issuer, EMPTY_NAME, notBefore, notAfter, extensions, caSigner, ca.publicKey, random)
     }
 
     /**
