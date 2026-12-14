@@ -159,9 +159,15 @@ object LanCertificateAuthority {
         val der = ca.encoded
         val id = hex(keyIdentifier(ca.publicKey).copyOf(8))
         val name = ca.subjectX500Principal.name.substringAfter("CN=").substringBefore(',')
+        // Installing a profile on an iPhone only asks for Install and the passcode; full trust is a separate switch
+        // (1.8.2), so the install screen's description says where it is.
         val description = "Lets this iPhone or iPad open Android WebCam inside LinkDock without a certificate warning. " +
+            "After installing, turn on full trust: Settings › General › About › Certificate Trust Settings (at the bottom), " +
+            "switch on “$name”, then tap Continue. " +
             "Only valid for private network addresses (192.168.x.x, 10.x.x.x, 172.16-31.x.x); it cannot vouch for any website. " +
-            "让这台 iPhone/iPad 能在 LinkDock 里直接打开 Android WebCam。只对局域网地址有效，不能用于任何网站。"
+            "让这台 iPhone/iPad 能在 LinkDock 里直接打开 Android WebCam。" +
+            "装好后还要打开完全信任：设置 › 通用 › 关于本机 › 证书信任设置（在最下面），打开「$name」，在弹窗里点「继续」。" +
+            "只对局域网地址有效，不能用于任何网站。"
         val xml = """
             |<?xml version="1.0" encoding="UTF-8"?>
             |<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

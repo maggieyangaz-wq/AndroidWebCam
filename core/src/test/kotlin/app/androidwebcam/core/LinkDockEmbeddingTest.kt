@@ -226,6 +226,18 @@ class LinkDockEmbeddingTest {
     }
 
     @Test
+    fun profileSaysWhereToTurnOnFullTrust() {
+        // An iPhone only shows Install and the passcode; full trust is turned on separately (1.8.2).
+        val ca = newCa()
+        val xml = String(LanCertificateAuthority.mobileConfig(ca.certificate), Charsets.UTF_8)
+        val name = ca.certificate.subjectX500Principal.name.substringAfter("CN=").substringBefore(',')
+        assertEquals(2, Regex("Settings › General › About › Certificate Trust Settings").findAll(xml).count())
+        assertEquals(2, Regex("设置 › 通用 › 关于本机 › 证书信任设置").findAll(xml).count())
+        assertTrue(xml.contains("打开「$name」"))
+        assertTrue(xml.contains("switch on “$name”"))
+    }
+
+    @Test
     fun noProfileWhileSelfSigned() {
         start(withCa = false)
         connect().use { c ->
