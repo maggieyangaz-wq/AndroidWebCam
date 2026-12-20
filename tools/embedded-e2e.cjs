@@ -115,6 +115,19 @@ async function messages(page) {
       const dark = await frame.waitForFunction(() => document.getElementById('btn-torch').getAttribute('aria-pressed') === 'false' &&
         !document.getElementById('btn-torch').disabled, null, { timeout: 5000 }).then(() => true, () => false);
       check('embedded viewer switches the phone\'s flashlight on and off', lit && dark);
+      // The zoom too.
+      const label = (want) => frame.waitForFunction((w) => document.getElementById('btn-zoom').textContent === w &&
+        !document.getElementById('zoom').hidden, want, { timeout: 5000 }).then(() => true, () => false);
+      const zoomShown = await label('1\u00D7');
+      await frame.click('#btn-zoom');
+      await frame.click('#zoom-in');
+      const zoomedIn = await label('1.5\u00D7');
+      let phoneZoom = null;
+      for (const end = Date.now() + 5000; phoneZoom !== 1.5 && Date.now() < end; await page.waitForTimeout(200)) {
+        phoneZoom = await frame.evaluate(async () => (await (await fetch('/api/status', { headers: { 'X-AWC-Session': sessionStorage.getItem('awc-session') } })).json()).zoom.ratio);
+      }
+      await frame.click('#zoom-out');
+      check('embedded viewer zooms the phone\'s camera', zoomShown && zoomedIn && phoneZoom === 1.5 && (await label('1\u00D7')), String(phoneZoom));
       await page.waitForFunction(() => window.messages.some((m) => m.data && m.data.state === 'live'), null, { timeout: 5000 });
       check('the viewer tells the dock it is live', true);
       const stored = await frame.evaluate(() => sessionStorage.getItem('awc-session'));

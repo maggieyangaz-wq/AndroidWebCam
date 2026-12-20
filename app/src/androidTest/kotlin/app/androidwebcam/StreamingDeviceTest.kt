@@ -315,6 +315,33 @@ class StreamingDeviceTest {
                     log("flashlight: this camera has none (no button in the viewer page, switching refused)")
                 }
 
+                // The zoom: logged-in viewers move it like the slider in the app (both show the same
+                // value), within the camera's range; an AI key cannot change it.
+                fun shownZoom() = Regex("\"zoom\":(null|\\{[^}]*\\})").find(c.request("GET", "/api/status", authority, mapOf("Cookie" to cookie)).text)?.groupValues?.get(1)
+                assertEquals(401, c.request("POST", "/api/zoom", authority, viaAiKey, "{\"ratio\":2}").status)
+                if (state.zoomMax > state.zoomMin + 0.01f) {
+                    val range = "\"min\":${zoomNumber(state.zoomMin)},\"max\":${zoomNumber(state.zoomMax)}"
+                    assertEquals("{$range,\"ratio\":${zoomNumber(state.zoomMin)}}", shownZoom())
+                    val target = (state.zoomMin * 2).coerceAtMost(state.zoomMax)
+                    val zoomed = c.request("POST", "/api/zoom", authority, json, "{\"ratio\":$target}")
+                    assertEquals(200, zoomed.status)
+                    assertEquals("{$range,\"ratio\":${zoomNumber(target)}}", zoomed.text)
+                    assertEquals("the app's slider follows", target, StreamController.state.value.zoom, 0.001f)
+                    Thread.sleep(1_100) // at most one picture per second and address
+                    val zoomedPicture = c.request("GET", "/api/snapshot", authority, mapOf("Cookie" to cookie))
+                    assertEquals("pictures keep coming while zoomed", 200, zoomedPicture.status)
+                    val zoomedBitmap = BitmapFactory.decodeByteArray(zoomedPicture.body, 0, zoomedPicture.body.size)
+                    assertTrue("zoomed picture: a portrait JPEG", zoomedBitmap != null && zoomedBitmap.height > zoomedBitmap.width)
+                    assertEquals("{$range,\"ratio\":${zoomNumber(state.zoomMax)}}", c.request("POST", "/api/zoom", authority, json, "{\"ratio\":500}").text)
+                    StreamController.setZoom(state.zoomMin) // moved back in the app
+                    assertEquals("{$range,\"ratio\":${zoomNumber(state.zoomMin)}}", shownZoom())
+                    log("zoom ${state.zoomMin}..${state.zoomMax}: changed from the viewer page and in the app")
+                } else {
+                    assertEquals("null", shownZoom())
+                    assertEquals(409, c.request("POST", "/api/zoom", authority, json, "{\"ratio\":2}").status)
+                    log("zoom: this camera cannot zoom (no zoom control in the viewer page, changes refused)")
+                }
+
                 StreamController.revokeAiKeys()
                 assertTrue(StreamController.state.value.aiKeys.isEmpty())
                 assertEquals("single pictures never use the microphone", AudioState.STANDBY, StreamController.state.value.audio)
@@ -474,6 +501,10 @@ class StreamingDeviceTest {
     }
 
     // ------------------------------------------------------------------ helpers
+
+    /** A zoom ratio as the phone writes it for the viewer page (two decimals, no trailing zeros). */
+    private fun zoomNumber(value: Float): String =
+        java.math.BigDecimal(value.toDouble()).setScale(2, java.math.RoundingMode.HALF_UP).stripTrailingZeros().toPlainString()
 
     private fun log(message: String) = println("AWC-TEST $message")
 

@@ -66,6 +66,8 @@ class WebCamServer(
     private val battery: () -> Battery? = { null },
     /** The phone's flashlight, switched by logged-in viewers (never by AI keys or the cloud relay). */
     private val torch: Torch = Torch.NONE,
+    /** The camera's zoom, changed by logged-in viewers (never by AI keys or the cloud relay). */
+    private val zoom: Zoom.Control = Zoom.NONE,
 ) {
     data class Options(
         val port: Int,
@@ -286,6 +288,7 @@ class WebCamServer(
             "/api/snapshot" -> onlyGet(x) { snapshot(x) }
             "/api/ai-key" -> onlyPost(x) { createAiKey(x) }
             "/api/torch" -> onlyPost(x) { switchTorch(x) }
+            "/api/zoom" -> onlyPost(x) { setZoom(x) }
             else -> if (method == "GET" || method == "POST") respond(x, error(404)) else respond(x, error(405).header("Allow", "GET, POST"))
         }
     }
@@ -341,6 +344,8 @@ class WebCamServer(
             "battery" to (currentBattery()?.json() ?: "null"),
             // The flashlight button (null: no flashlight); H.264 viewers get changes pushed.
             "torch" to Torch.json(currentTorch()),
+            // The zoom control (null: this camera cannot zoom); H.264 viewers get changes pushed.
+            "zoom" to (currentZoom()?.json() ?: "null"),
         )
         return respond(x, HttpResponse(200).json(json))
     }
@@ -473,6 +478,7 @@ class WebCamServer(
             var lastAuthCheck = 0L
             var sentBattery: Battery? = null
             var sentTorch: Boolean? = null // nothing sent yet: a phone without a flashlight sends nothing
+            var sentZoom: String? = null // likewise for a camera without zoom
             while (open.get() && running.get()) {
                 val now = monotonicMillis()
                 if (now - lastAuthCheck >= 1000) {
@@ -502,6 +508,17 @@ class WebCamServer(
                         synchronized(writeLock) {
                             watchdog.guard(socket) {
                                 WebSocket.writeFrame(out, WebSocket.OP_TEXT, torchMessage(torchNow).toByteArray(Charsets.UTF_8))
+                                out.flush()
+                            }
+                        }
+                    }
+                    // The zoom (changed here, by another viewer or on the phone): right after connecting, then whenever it changes.
+                    val zoomNow = currentZoom()?.json()
+                    if (zoomNow != sentZoom) {
+                        sentZoom = zoomNow
+                        synchronized(writeLock) {
+                            watchdog.guard(socket) {
+                                WebSocket.writeFrame(out, WebSocket.OP_TEXT, zoomMessage(zoomNow).toByteArray(Charsets.UTF_8))
                                 out.flush()
                             }
                         }
@@ -649,7 +666,33 @@ class WebCamServer(
         return respond(x, HttpResponse(200).json(Torch.json(state)))
     }
 
+    /**
+     * Zooms the camera: {"ratio":2.5}, kept within the camera's range. Logged-in viewers only (a
+     * session, like the live video), same-origin; an AI access key cannot change it.
+     */
+    private fun setZoom(x: Exchange): Boolean {
+        authenticate(x) ?: return respond(x, unauthorized())
+        if (!sameOrigin(x)) return respond(x, error(403))
+        if (!isJson(x.request)) return respond(x, error(415))
+        val ratio = Json.numberField(String(x.request.body, Charsets.UTF_8), "ratio")
+            ?.takeIf { it > 0 && it <= MAX_ZOOM_REQUEST } ?: return respond(x, error(400))
+        val state = try {
+            zoom.set(ratio.toFloat())
+        } catch (e: Exception) {
+            logger.w("zoom could not be changed", e)
+            null
+        } ?: return respond(x, HttpResponse(409).json(Json.obj("error" to Json.quote("no-zoom"))))
+        return respond(x, HttpResponse(200).json(state.json()))
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    /** Never fails the request or the stream: a zoom that cannot be read is just not offered. */
+    private fun currentZoom(): Zoom? = try {
+        zoom.state()
+    } catch (e: Exception) {
+        null
+    }
 
     /** Never fails the request or the stream: a flashlight that cannot be read is just not offered. */
     private fun currentTorch(): Boolean? = try {
@@ -743,6 +786,10 @@ class WebCamServer(
         "on" to state.toString(),
     )
 
+    /** {"type":"zoom","min":1,"max":10,"ratio":2.5}; {"type":"zoom","ratio":null} once the camera cannot zoom. */
+    private fun zoomMessage(zoomJson: String?): String =
+        if (zoomJson == null) "{\"type\":\"zoom\",\"ratio\":null}" else "{\"type\":\"zoom\"," + zoomJson.substring(1)
+
     private fun audioConfigMessage(cfg: AudioConfig): String = Json.obj(
         "type" to Json.quote("audio-config"),
         "codec" to Json.quote(cfg.codec),
@@ -811,6 +858,8 @@ class WebCamServer(
         const val KEEP_ALIVE_TIMEOUT_MS = 15_000
         const val WS_IDLE_TIMEOUT_MS = 30_000
         const val MAX_REQUESTS_PER_CONNECTION = 100
+        /** Zoom ratios above this are refused as nonsense (cameras zoom far less; the camera's own range applies). */
+        private const val MAX_ZOOM_REQUEST = 1000.0
 
         /** Login/pairing request header of a viewer embedded in LinkDock: answer with the token, not a cookie. */
         const val EMBEDDED_HEADER = "x-awc-embedded"

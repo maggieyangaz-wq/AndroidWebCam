@@ -33,6 +33,11 @@
       torchOff: 'Turn on the phone\'s flashlight',
       torchOn: 'Flashlight on (tap to turn it off)',
       torchFailed: 'The phone\'s flashlight could not be switched. Try again.',
+      zoomChip: 'Zoom {n} (tap to adjust)',
+      zoomOut: 'Zoom out',
+      zoomIn: 'Zoom in',
+      zoomSlider: 'Zoom',
+      zoomFailed: 'The phone\'s zoom could not be changed. Try again.',
       fullscreen: 'Fullscreen',
       logout: 'Disconnect',
       invalid: 'Wrong code. {n} attempt(s) left before a temporary lock.',
@@ -107,6 +112,11 @@
       torchOff: '打开手机闪光灯',
       torchOn: '闪光灯已打开（点一下关闭）',
       torchFailed: '没能开关手机的闪光灯，请再试一次。',
+      zoomChip: '缩放 {n}（点一下调整）',
+      zoomOut: '缩小',
+      zoomIn: '放大',
+      zoomSlider: '缩放',
+      zoomFailed: '没能调整手机的缩放，请再试一次。',
       fullscreen: '全屏',
       logout: '断开连接',
       invalid: '访问码错误，再错 {n} 次将被暂时锁定。',
@@ -186,6 +196,12 @@
   let torchOn = null; // the phone's flashlight: true / false, null = none (no button)
   let torchBusy = false; // a switch request is on its way
   let torchSwitchedAt = 0; // when this viewer last switched it (older status answers are outdated)
+  let zoom = null; // the camera's zoom { min, max, ratio }, null = it cannot zoom (no zoom control)
+  let zoomBusy = false; // a zoom request is on its way
+  let zoomWanted = null; // the ratio to send once the request on its way is answered
+  let zoomDragging = false; // this viewer is moving the slider
+  let zoomChangedAt = 0; // when this viewer last changed it (older status answers are outdated)
+  const ZOOM_STOPS = [1, 1.5, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 50, 100]; // the − and + buttons go from stop to stop
 
   // Liveness. The phone answers every ping (H.264) or status request (MJPEG); without an answer for
   // SIGNAL_TIMEOUT_MS it is gone (Wi-Fi lost, streaming stopped, app ended): a phone that vanishes from
@@ -337,6 +353,15 @@
     $('btn-record').addEventListener('click', toggleRecording);
     $('btn-sound').addEventListener('click', toggleSound);
     $('btn-torch').addEventListener('click', toggleTorch);
+    $('btn-zoom').addEventListener('click', toggleZoomControls);
+    $('zoom-in').addEventListener('click', () => stepZoom(1));
+    $('zoom-out').addEventListener('click', () => stepZoom(-1));
+    const slider = $('zoom-slider');
+    slider.addEventListener('input', () => { zoomDragging = true; if (zoom) setZoom(sliderToRatio(Number(slider.value))); });
+    slider.addEventListener('change', () => { zoomDragging = false; if (zoom) setZoom(sliderToRatio(Number(slider.value))); });
+    slider.addEventListener('pointerup', () => { zoomDragging = false; });
+    slider.addEventListener('pointercancel', () => { zoomDragging = false; });
+    $('zoom').addEventListener('dblclick', (e) => e.stopPropagation()); // a double tap on the zoom is not "fullscreen"
     // Browsers start sound only after the viewer touched the page: any touch turns it on (unless muted).
     document.addEventListener('pointerdown', () => { if (audioConfig && !audioMuted) startAudioOutput(); }, true);
     document.addEventListener('keydown', () => { if (audioConfig && !audioMuted) startAudioOutput(); }, true);
@@ -408,6 +433,7 @@
     stopped = true;
     hideBattery();
     showTorch(null);
+    showZoom(null);
     lastConfig = null;
     audioConfig = null;
     closeAudioDecoder();
@@ -498,6 +524,7 @@
       showBattery(info && info.battery);
       // An answer to a request sent before this viewer switched the flashlight shows the old state.
       if (!torchBusy && asked >= torchSwitchedAt) showTorch(info && info.torch ? info.torch.on : null);
+      if (asked >= zoomChangedAt) phoneZoom(info ? info.zoom : null);
     } catch (e) {
       // no answer: lastHeard ages until the signal counts as lost
     } finally {
@@ -592,6 +619,7 @@
       updateSoundUi();
       hideBattery(); // sent again by the next connection
       showTorch(null); // likewise
+      showZoom(null);
       if (stopped || mode !== 'h264') return;
       clearPicture();
       // The phone ended this session while it was watched (new access code).
@@ -638,6 +666,7 @@
     if (message.type === 'audio-config' || message.type === 'audio-off') { onAudioConfig(message.type === 'audio-config' ? message : null); return; }
     if (message.type === 'battery') { showBattery(message); return; }
     if (message.type === 'torch') { showTorch(message.on); return; }
+    if (message.type === 'zoom') { phoneZoom(message.ratio === null ? null : message); return; }
     if (message.type !== 'config') return;
     lastConfig = message;
     if (recording && recording.kind === 'h264') recordConfig(message);
@@ -1068,6 +1097,124 @@
       torchBusy = false;
       updateTorchUi();
     }
+  }
+
+  // ------------------------------------------------------------- the camera's zoom
+  //
+  // The same slider as in the app on the phone: a "1×" chip on the picture shows the zoom, a tap on it
+  // opens − / slider / +. Changes made elsewhere (the app, another viewer) arrive like the flashlight's.
+  // Only one request at a time: while it is on its way, the newest wish waits and is sent next.
+
+  function validZoom(info) {
+    return !!info && [info.min, info.max, info.ratio].every((v) => typeof v === 'number' && isFinite(v)) && info.min > 0 && info.max > info.min;
+  }
+
+  function showZoom(info) {
+    zoom = !stopped && validZoom(info) ? { min: info.min, max: info.max, ratio: Math.min(info.max, Math.max(info.min, info.ratio)) } : null;
+    if (!zoom) $('zoom-controls').hidden = true;
+    updateZoomUi();
+  }
+
+  /** The zoom as the phone reports it; while this viewer is changing it, its own value stays. */
+  function phoneZoom(info) {
+    if (validZoom(info) && zoom && (zoomBusy || zoomDragging || zoomWanted !== null)) return;
+    showZoom(info);
+  }
+
+  function zoomLabel(ratio) {
+    return (Math.round(ratio * 10) / 10) + '\u00D7';
+  }
+
+  function sliderToRatio(position) {
+    return zoom.min * Math.pow(zoom.max / zoom.min, position / 1000); // even steps for 1×→2× and 5×→10×
+  }
+
+  function ratioToSlider(ratio) {
+    return Math.round(1000 * Math.log(ratio / zoom.min) / Math.log(zoom.max / zoom.min));
+  }
+
+  function updateZoomUi() {
+    $('zoom').hidden = zoom === null;
+    if (!zoom) return;
+    const label = zoomLabel(zoom.ratio);
+    const chip = $('btn-zoom');
+    chip.textContent = label;
+    chip.title = t('zoomChip', label);
+    chip.setAttribute('aria-label', chip.title);
+    chip.setAttribute('aria-expanded', $('zoom-controls').hidden ? 'false' : 'true');
+    chip.classList.toggle('zoomed', zoom.ratio > zoom.min + 0.05);
+    const slider = $('zoom-slider');
+    if (!zoomDragging) slider.value = String(ratioToSlider(zoom.ratio));
+    slider.setAttribute('aria-valuetext', label);
+    $('zoom-out').disabled = zoom.ratio <= zoom.min + 0.005;
+    $('zoom-in').disabled = zoom.ratio >= zoom.max - 0.005;
+  }
+
+  function toggleZoomControls() {
+    if (!zoom) return;
+    $('zoom-controls').hidden = !$('zoom-controls').hidden;
+    updateZoomUi();
+  }
+
+  /** − / +: to the next stop below or above (1×, 1.5×, 2×, 3×, …), within the camera's range. */
+  function stepZoom(direction) {
+    if (!zoom) return;
+    const stops = [zoom.min, ...ZOOM_STOPS.filter((v) => v > zoom.min + 0.01 && v < zoom.max - 0.01), zoom.max];
+    const next = direction > 0 ? stops.find((v) => v > zoom.ratio + 0.01) : stops.slice().reverse().find((v) => v < zoom.ratio - 0.01);
+    if (next !== undefined) setZoom(next);
+  }
+
+  function setZoom(ratio) {
+    if (!zoom || !isFinite(ratio)) return;
+    const value = Math.round(Math.min(zoom.max, Math.max(zoom.min, ratio)) * 100) / 100;
+    zoom.ratio = value; // shown at once; the phone's answer confirms it
+    updateZoomUi();
+    zoomWanted = value;
+    if (!zoomBusy) sendZoom();
+  }
+
+  async function sendZoom() {
+    const generation = viewerGeneration;
+    zoomBusy = true;
+    let failed = false;
+    try {
+      while (zoomWanted !== null && generation === viewerGeneration && !stopped) {
+        const ratio = zoomWanted;
+        zoomWanted = null;
+        const r = await post('/api/zoom', { ratio });
+        if (generation !== viewerGeneration || stopped) return;
+        let info = null;
+        try { info = await r.json(); } catch (e) { /* not JSON */ }
+        if (r.ok && validZoom(info)) {
+          zoomChangedAt = Date.now();
+          if (zoomWanted === null && !zoomDragging) showZoom(info);
+        } else {
+          failed = r.status !== 409; // 409: the camera cannot zoom (any more)
+          zoomWanted = null;
+          if (!failed) showZoom(null);
+          break;
+        }
+      }
+    } catch (e) {
+      failed = generation === viewerGeneration && !stopped;
+      zoomWanted = null;
+    } finally {
+      zoomBusy = false;
+    }
+    if (failed) {
+      toast(t('zoomFailed')); // e.g. the session just ended: the liveness checks take it from here
+      refreshZoom();
+    }
+  }
+
+  /** After a refused change: show the phone's actual zoom again. */
+  async function refreshZoom() {
+    try {
+      const r = await fetchStatus();
+      if (!r.ok || stopped || zoomBusy || zoomDragging) return;
+      const info = await r.json();
+      if (!stopped && !zoomBusy && !zoomDragging) showZoom(info.zoom);
+    } catch (e) { /* the liveness checks notice a lost phone */ }
   }
 
   // ------------------------------------------------------------- toolbar

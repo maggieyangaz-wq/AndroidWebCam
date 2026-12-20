@@ -5,6 +5,7 @@ import app.androidwebcam.core.http.WebSocket
 import app.androidwebcam.core.server.Battery
 import app.androidwebcam.core.server.Torch
 import app.androidwebcam.core.server.WebCamServer
+import app.androidwebcam.core.server.Zoom
 import app.androidwebcam.core.stream.AudioConfig
 import app.androidwebcam.core.stream.AudioFrame
 import app.androidwebcam.core.stream.EncodedFrame
@@ -35,6 +36,9 @@ class ServerIntegrationTest {
     /** The phone's flashlight as the app reports it (null: none); switches are recorded. */
     @Volatile private var torchOn: Boolean? = null
     private val torchSwitches = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+    /** The camera's zoom as the app reports it (null: it cannot zoom); requested ratios are recorded. */
+    @Volatile private var zoom: Zoom? = null
+    private val zoomRequests = java.util.concurrent.CopyOnWriteArrayList<Float>()
     private lateinit var server: WebCamServer
     private lateinit var host: String
 
@@ -61,6 +65,15 @@ class ServerIntegrationTest {
                     torchSwitches.add(on)
                     torchOn = on
                     return on
+                }
+            },
+            zoom = object : Zoom.Control {
+                override fun state(): Zoom? = zoom
+
+                override fun set(ratio: Float): Zoom? {
+                    val z = zoom ?: return null
+                    zoomRequests.add(ratio)
+                    return z.copy(ratio = ratio.coerceIn(z.min, z.max)).also { zoom = it }
                 }
             },
         )
@@ -503,6 +516,82 @@ class ServerIntegrationTest {
             WebSocket.writeMaskedFrame(c.output, WebSocket.OP_TEXT, "{\"type\":\"ping\"}".toByteArray(), java.security.SecureRandom())
             c.output.flush()
             assertEquals("{\"type\":\"pong\"}", String(readServerFrame(c).second))
+        }
+    }
+
+    @Test
+    fun viewersZoomTheCamera() {
+        val cookie = connect().use { login(it) }
+        val viewer = mapOf("Cookie" to cookie, "Origin" to "https://$host", "Content-Type" to "application/json")
+        connect().use { c ->
+            // A camera without zoom: no zoom control, nothing to change.
+            assertTrue(c.request("GET", "/api/status", host, mapOf("Cookie" to cookie)).text.contains("\"zoom\":null"))
+            assertEquals(409, c.request("POST", "/api/zoom", host, viewer, "{\"ratio\":2}").status)
+            zoom = Zoom(1f, 10f, 1f)
+            assertTrue(c.request("GET", "/api/status", host, mapOf("Cookie" to cookie)).text.contains("\"zoom\":{\"min\":1,\"max\":10,\"ratio\":1}"))
+
+            val zoomed = c.request("POST", "/api/zoom", host, viewer, "{\"ratio\":2.5}")
+            assertEquals(200, zoomed.status)
+            assertEquals("{\"min\":1,\"max\":10,\"ratio\":2.5}", zoomed.text)
+            assertEquals(2.5f, zoom!!.ratio)
+            assertTrue(c.request("GET", "/api/status", host, mapOf("Cookie" to cookie)).text.contains("\"ratio\":2.5}"))
+            // Kept within the camera's range; two decimals are enough for every viewer.
+            assertEquals("{\"min\":1,\"max\":10,\"ratio\":10}", c.request("POST", "/api/zoom", host, viewer, "{\"ratio\":40}").text)
+            assertEquals("{\"min\":1,\"max\":10,\"ratio\":1}", c.request("POST", "/api/zoom", host, viewer, "{ \"ratio\" : 0.5 }").text)
+            assertEquals("{\"min\":1,\"max\":10,\"ratio\":3.33}", c.request("POST", "/api/zoom", host, viewer, "{\"ratio\":3.3333}").text)
+            assertEquals(listOf(2.5f, 40f, 0.5f, 3.3333f), zoomRequests.toList())
+
+            // Only logged-in viewers, from the viewer page itself, with a clear request.
+            assertEquals(401, c.request("POST", "/api/zoom", host, viewer - "Cookie", "{\"ratio\":2}").status)
+            assertEquals(403, c.request("POST", "/api/zoom", host, viewer - "Origin", "{\"ratio\":2}").status)
+            assertEquals(403, c.request("POST", "/api/zoom", host, viewer + ("Origin" to "https://evil.example"), "{\"ratio\":2}").status)
+            assertEquals(415, c.request("POST", "/api/zoom", host, viewer + ("Content-Type" to "text/plain"), "{\"ratio\":2}").status)
+            for (bad in listOf("{}", "{\"ratio\":\"2\"}", "{\"ratio\":0}", "{\"ratio\":-2}", "{\"ratio\":NaN}", "{\"ratio\":1e9}", "{\"ratio\":2x}", "{\"zoom\":2}")) {
+                assertEquals(bad, 400, c.request("POST", "/api/zoom", host, viewer, bad).status)
+            }
+            assertEquals(405, c.request("GET", "/api/zoom", host, mapOf("Cookie" to cookie)).status)
+            // An AI access key takes single pictures only: it cannot zoom.
+            val key = aiKeys.create(java.net.InetAddress.getByName("127.0.0.1"))
+            val ai = mapOf("Authorization" to "Bearer $key", "Origin" to "https://$host", "Content-Type" to "application/json")
+            assertEquals(401, c.request("POST", "/api/zoom", host, ai, "{\"ratio\":2}").status)
+            assertEquals(4, zoomRequests.size)
+
+            // Inside LinkDock (no cookies): the page's own token in the header.
+            val embedded = c.request("POST", "/api/login", host, viewer - "Cookie" + ("X-AWC-Embedded" to "1"), "{\"code\":\"${access.displayCode}\"}")
+            val token = Regex("\"session\":\"([A-Za-z0-9_-]+)\"").find(embedded.text)!!.groupValues[1]
+            assertEquals(200, c.request("POST", "/api/zoom", host, viewer - "Cookie" + ("X-AWC-Session" to token), "{\"ratio\":2}").status)
+            assertEquals(2f, zoom!!.ratio)
+        }
+        // Live (H.264) viewers see every change, also one made on the phone: at once, then when it changes.
+        connect().use { c ->
+            c.send(
+                "GET /ws HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                    "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+                    "Origin: https://$host\r\nCookie: $cookie\r\n\r\n",
+            )
+            assertEquals(101, c.readResponse(readBody = false).status)
+            assertEquals("{\"type\":\"zoom\",\"min\":1,\"max\":10,\"ratio\":2}", String(readServerFrame(c).second))
+            zoom = Zoom(1f, 10f, 4.001f) // moved on the phone
+            assertEquals("{\"type\":\"zoom\",\"min\":1,\"max\":10,\"ratio\":4}", String(readServerFrame(c).second))
+            zoom = Zoom(1f, 10f, 4.002f) // too small a change to show: nothing is sent
+            Thread.sleep(1_500)
+            WebSocket.writeMaskedFrame(c.output, WebSocket.OP_TEXT, "{\"type\":\"ping\"}".toByteArray(), java.security.SecureRandom())
+            c.output.flush()
+            assertEquals("{\"type\":\"pong\"}", String(readServerFrame(c).second))
+            zoom = null // the camera cannot zoom any more: the control goes away
+            assertEquals("{\"type\":\"zoom\",\"ratio\":null}", String(readServerFrame(c).second))
+        }
+    }
+
+    @Test
+    fun zoomValuesAreChecked() {
+        assertEquals("{\"min\":1,\"max\":8.5,\"ratio\":1.25}", Zoom(1f, 8.5f, 1.25f).json())
+        for ((min, max, ratio) in listOf(Triple(1f, 1f, 1f), Triple(0f, 2f, 1f), Triple(1f, Float.NaN, 1f), Triple(1f, 2f, Float.POSITIVE_INFINITY))) {
+            try {
+                Zoom(min, max, ratio)
+                fail("zoom $min..$max ($ratio) must be refused")
+            } catch (expected: IllegalArgumentException) {
+            }
         }
     }
 
