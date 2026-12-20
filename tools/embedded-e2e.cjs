@@ -21,14 +21,28 @@ function check(name, ok, detail) {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`);
 }
 
-/** A page of [site] that embeds the viewer and records the messages it receives. */
-function dockPage(src) {
+/**
+ * A page of [site] that embeds the viewer and records the messages it receives. [saves]: like
+ * LinkDock 1.2.4 and newer, it answers that it saves files, and keeps what the viewer hands it
+ * (window.saves: name, type, size and first bytes of each file).
+ */
+function dockPage(src, saves) {
   return `<!doctype html><meta charset="utf-8"><title>dock</title>
 <style>body{margin:0;background:#111}iframe{border:0;width:960px;height:600px}</style>
 <iframe id="app" src="${src}" allow="fullscreen; autoplay" referrerpolicy="origin"></iframe>
 <script>
   window.messages = [];
-  addEventListener('message', (e) => window.messages.push({ origin: e.origin, data: e.data }));
+  window.saves = [];
+  const SAVES = ${saves ? 'true' : 'false'};
+  addEventListener('message', async (e) => {
+    const data = e.data;
+    window.messages.push({ origin: e.origin, data: data && data.type === 'linkdock-save' ? { type: data.type } : data });
+    if (SAVES && data && data.type === 'linkdock-app') e.source.postMessage({ type: 'linkdock-host', saves: true }, e.origin);
+    if (data && data.type === 'linkdock-save' && data.blob instanceof Blob) {
+      const head = Array.from(new Uint8Array(await data.blob.slice(0, 12).arrayBuffer()));
+      window.saves.push({ origin: e.origin, app: data.app, name: data.name, type: data.blob.type, size: data.blob.size, head });
+    }
+  });
 </script>`;
 }
 
@@ -38,7 +52,10 @@ async function newContext(browser, options = {}) {
   await context.grantPermissions(['local-network-access']).catch(() => {});
   const problems = [];
   for (const site of ['https://dock.test', 'https://evil.test']) {
-    await context.route(site + '/**', (route) => route.fulfill({ contentType: 'text/html', body: dockPage(base + '/') }));
+    await context.route(site + '/**', (route) => route.fulfill({
+      contentType: 'text/html',
+      body: dockPage(base + '/', new URL(route.request().url()).pathname === '/saves'),
+    }));
   }
   context.on('page', (page) => {
     page.on('console', (m) => { if (/Content Security Policy|Refused to|Uncaught/i.test(m.text())) problems.push(m.text()); });
@@ -76,6 +93,19 @@ async function waitForPicture(frame) {
 async function messages(page) {
   return page.evaluate(() => window.messages.filter((m) => m.data && m.data.type === 'linkdock-app'));
 }
+
+/** Logs in inside the dock page [page] and waits for the H.264 picture; returns the viewer's frame. */
+async function loginInDock(page) {
+  const frame = await appFrame(page);
+  await frame.waitForSelector('#login:not([hidden])', { timeout: 10000 });
+  await frame.fill('#code', info.code);
+  await frame.click('#btn-connect');
+  await frame.waitForSelector('#viewer:not([hidden])', { timeout: 10000 });
+  return (await waitForPicture(frame)) === 'h264' ? frame : null;
+}
+
+const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
+const isFtyp = (head) => String.fromCharCode(...head.slice(4, 8)) === 'ftyp';
 
 (async () => {
   const browser = await chromium.launch();
@@ -132,6 +162,13 @@ async function messages(page) {
       check('the viewer tells the dock it is live', true);
       const stored = await frame.evaluate(() => sessionStorage.getItem('awc-session'));
       check('the token stays in this tab only (sessionStorage)', typeof stored === 'string' && stored.length === 43);
+      // A dock page that does not say it saves files (LinkDock before 1.2.4): the snapshot is a
+      // download, as in a browser tab. A message from anywhere but the dock page changes nothing.
+      await frame.evaluate(() => window.postMessage({ type: 'linkdock-host', saves: true }, '*'));
+      const snap = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), frame.click('#btn-snapshot')])
+        .then(([d]) => d.suggestedFilename(), () => '');
+      check('without LinkDock\'s answer the snapshot is downloaded as before', /^androidwebcam-.+\.png$/.test(snap) &&
+        (await page.evaluate(() => window.saves.length)) === 0, snap);
       const cookies = await context.cookies(base);
       check('no cookie was kept for the embedded viewer', cookies.length === 0, JSON.stringify(cookies.map((c) => c.name)));
       if (outDir) await page.screenshot({ path: path.join(outDir, 'embedded-viewer.png') });
@@ -179,6 +216,39 @@ async function messages(page) {
       const frame = await frameHandle.contentFrame();
       const loaded = frame ? await frame.evaluate(() => !!document.getElementById('login')).catch(() => false) : false;
       check('another site cannot embed the viewer', !loaded && (await messages(page)).length === 0, blocked[0] || '');
+      await context.close();
+    }
+
+    // 4. A dock page that saves files (LinkDock 1.2.4 and newer): snapshots and recordings go to it
+    //    (iPhone/iPad home-screen apps cannot download from an embedded page), not to downloads.
+    {
+      const { context, problems } = await newContext(browser);
+      const page = await context.newPage();
+      const downloads = [];
+      page.on('download', (d) => downloads.push(d.suggestedFilename()));
+      await page.goto('https://dock.test/saves');
+      const frame = await loginInDock(page);
+      check('in a dock that saves files: H.264 picture', !!frame);
+      await frame.click('#btn-snapshot');
+      await page.waitForFunction(() => window.saves.length >= 1, null, { timeout: 10000 }).catch(() => {});
+      const [shot] = await page.evaluate(() => window.saves);
+      check('the snapshot is handed to the dock as a PNG file', shot && shot.origin === base && shot.app === 'androidwebcam' &&
+        /^androidwebcam-.+\.png$/.test(shot.name) && shot.type === 'image/png' && shot.size > 10000 &&
+        PNG_SIGNATURE.every((b, i) => shot.head[i] === b), JSON.stringify(shot));
+
+      await frame.click('#btn-record');
+      await frame.waitForSelector('#rec-status:not([hidden])');
+      await page.waitForTimeout(2500);
+      await frame.click('#btn-record');
+      await page.waitForFunction(() => window.saves.length >= 2, null, { timeout: 10000 }).catch(() => {});
+      const video = (await page.evaluate(() => window.saves))[1];
+      check('the recording is handed to the dock as an MP4 file', video && video.origin === base &&
+        /^androidwebcam-.+\.mp4$/.test(video.name) && video.type === 'video/mp4' && video.size > 100000 && isFtyp(video.head),
+        JSON.stringify(video));
+      const toastText = await frame.textContent('.toast').catch(() => '');
+      check('the viewer says LinkDock saves the recording', toastText.includes('LinkDock'), toastText);
+      check('nothing was downloaded inside the dock that saves files', downloads.length === 0, downloads.join(' '));
+      check('no CSP violations or script errors (dock that saves files)', problems.length === 0, problems.join(' | '));
       await context.close();
     }
   } finally {
