@@ -22,6 +22,9 @@
       recordLarge: 'the file reached its maximum size',
       recordEnded: 'Disconnected: the recording was stopped and saved on this device.',
       recordNewSound: 'the phone\'s sound changed its format',
+      recordSavedDock: 'Video handed to LinkDock to save.',
+      recordNextFileDock: 'Video handed to LinkDock to save; recording continues in a new file ({n}).',
+      recordEndedDock: 'Disconnected: the recording was stopped and handed to LinkDock to save.',
       soundOn: 'Sound on (tap to mute)',
       soundOff: 'Sound off (tap to hear the phone)',
       soundTap: 'Tap 🔇 to hear the phone\'s sound.',
@@ -101,6 +104,9 @@
       recordLarge: '文件已达到大小上限',
       recordEnded: '连接已断开，录像已停止并保存到这台设备。',
       recordNewSound: '手机的声音格式变了',
+      recordSavedDock: '录像已交给 LinkDock 保存。',
+      recordNextFileDock: '录像已交给 LinkDock 保存，接着录到新文件里（{n}）。',
+      recordEndedDock: '连接已断开，录像已停止并交给 LinkDock 保存。',
       soundOn: '声音已打开（点一下静音）',
       soundOff: '声音已关闭（点一下听手机的声音）',
       soundTap: '点 🔇 就能听到手机的声音。',
@@ -244,6 +250,9 @@
   // its own page; the phone allows only LinkDock to do so. Safari keeps no cookies for an embedded
   // page, so there the page keeps its session token itself (sessionStorage: this tab only) and sends
   // it in a header. It also tells LinkDock that it loaded: LinkDock cannot see a failed load.
+  // Snapshots and recordings: a download started inside an embedded page often goes nowhere (iPhone
+  // and iPad home-screen apps), so when LinkDock says it can save files, this page hands them to
+  // LinkDock's page on this device (postMessage to LinkDock's address only) instead of downloading.
   const EMBEDDED = (() => { try { return window.top !== window.self; } catch (e) { return true; } })();
   const SESSION_KEY = 'awc-session';
   let embeddedToken = null;
@@ -265,15 +274,48 @@
     return EMBEDDED && embeddedToken ? '&session=' + encodeURIComponent(embeddedToken) : '';
   }
 
+  /**
+   * The address of LinkDock's page (the embedding page), or null. The phone lets only LinkDock embed
+   * this page (frame-ancestors, decided from the same referrer), so the parent has this address.
+   */
+  function dockOrigin() {
+    if (!EMBEDDED) return null;
+    try {
+      if (location.ancestorOrigins && location.ancestorOrigins.length) return location.ancestorOrigins[0];
+      if (document.referrer) return new URL(document.referrer).origin;
+    } catch (e) { /* unknown */ }
+    return null;
+  }
+
   /** Tells LinkDock (the embedding page, and only it) whether this page waits for login or shows the picture. */
   function tellDock(state) {
-    if (!EMBEDDED) return;
-    let origin = null;
+    const origin = dockOrigin();
+    if (!origin) return;
     try {
-      if (location.ancestorOrigins && location.ancestorOrigins.length) origin = location.ancestorOrigins[0];
-      else if (document.referrer) origin = new URL(document.referrer).origin;
-      if (origin) window.parent.postMessage({ type: 'linkdock-app', app: 'androidwebcam', state }, origin);
+      window.parent.postMessage({ type: 'linkdock-app', app: 'androidwebcam', state }, origin);
     } catch (e) { /* not reachable: LinkDock shows its own hint */ }
+  }
+
+  // LinkDock answers each message above; from LinkDock 1.2.4 on it says that it saves files.
+  let dockSaves = false;
+  if (EMBEDDED) {
+    window.addEventListener('message', (event) => {
+      const data = event.data;
+      if (event.source !== window.parent || event.origin !== dockOrigin() || !data || data.type !== 'linkdock-host') return;
+      dockSaves = data.saves === true;
+    });
+  }
+
+  /** Hands [blob] to LinkDock to save on this device; false if LinkDock cannot (then the browser saves it). */
+  function giveToDock(blob, name) {
+    const origin = dockOrigin();
+    if (!dockSaves || !origin) return false;
+    try {
+      window.parent.postMessage({ type: 'linkdock-save', app: 'androidwebcam', name, blob }, origin);
+      return true;
+    } catch (e) {
+      return false;
+    }
   }
 
   /** True if [r] answers a successful login or pairing (inside LinkDock it carries the token). */
@@ -429,7 +471,7 @@
   }
 
   function stopStreaming() {
-    stopRecording(t('recordEnded'));
+    stopRecording('recordEnded');
     stopped = true;
     hideBattery();
     showTorch(null);
@@ -848,7 +890,7 @@
 
   function fallbackToMjpeg() {
     if (mode === 'mjpeg') return;
-    stopRecording(t('recordSaved')); // a recording of the H.264 stream ends here
+    stopRecording('recordSaved'); // a recording of the H.264 stream ends here
     if (audioConfig) toast(t('soundCompat'));
     audioConfig = null;
     closeAudioDecoder();
@@ -1264,7 +1306,7 @@
   const RECORD_TYPES = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
 
   function toggleRecording() {
-    if (recording) { stopRecording(t('recordSaved')); return; }
+    if (recording) { stopRecording('recordSaved'); return; }
     if (stopped) return;
     if (mode === 'h264') {
       if (!lastConfig || !lastPicture) { toast(t('recordNoPicture')); return; }
@@ -1282,7 +1324,7 @@
     updateRecordUi();
   }
 
-  /** Ends the recording and saves it (message: shown once it is saved). */
+  /** Ends the recording and saves it (message: the key of the text shown once it is saved). */
   function stopRecording(message) {
     const current = recording;
     if (!current) return;
@@ -1294,16 +1336,17 @@
 
   /** Saves the current file and continues the recording in the next one. */
   function nextRecordingFile(next, why) {
-    saveRecordingFile(recording.kind, recording.file, t('recordNextFile', why));
+    saveRecordingFile(recording.kind, recording.file, 'recordNextFile', why);
     recording.file = next;
   }
 
-  function saveRecordingFile(kind, file, message) {
+  /** Saves [file]; then shows the text [message] (a key; with "Dock" added if LinkDock saves it). */
+  function saveRecordingFile(kind, file, message, detail) {
     const name = 'androidwebcam-' + new Date(file.startedAt).toISOString().replace(/[:.]/g, '-');
     const done = (blob, extension) => {
       if (!blob) { toast(t('recordEmpty')); return; }
-      saveBlob(blob, name + '.' + extension);
-      toast(message);
+      const toDock = saveBlob(blob, name + '.' + extension);
+      toast(t(toDock ? message + 'Dock' : message, detail));
     };
     if (kind === 'h264') done(file.samples ? mp4Blob(file) : null, 'mp4');
     else finishCanvasRecording(file, done);
@@ -1653,7 +1696,7 @@
       if (recording && recording.file === file && file.bytes >= RECORD_FILE_BYTES) {
         const next = startCanvasRecording();
         if (next) nextRecordingFile(next, t('recordLarge'));
-        else stopRecording(t('recordSaved'));
+        else stopRecording('recordSaved');
       }
     };
     return file;
@@ -1758,7 +1801,9 @@
     }
   }
 
+  /** Saves [blob] as a file on this device: by LinkDock if it can (then true), otherwise as a download. */
   function saveBlob(blob, name) {
+    if (giveToDock(blob, name)) return true;
     const link = document.createElement('a');
     link.href = URL.createObjectURL(blob);
     link.download = name;
@@ -1766,6 +1811,7 @@
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    return false;
   }
 
   async function copyText(button) {
