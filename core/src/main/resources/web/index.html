@@ -30,6 +30,14 @@
   <div id="stage">
     <canvas id="canvas" aria-label="Live camera"></canvas>
     <img id="mjpeg" alt="Live camera" hidden>
+    <div id="zoom" class="zoom" hidden>
+      <div id="zoom-controls" class="zoom-controls" hidden>
+        <button id="zoom-out" type="button" data-i18n-title="zoomOut" title="Zoom out">&minus;</button>
+        <input id="zoom-slider" type="range" min="0" max="1000" step="1" value="0" data-i18n-title="zoomSlider" title="Zoom">
+        <button id="zoom-in" type="button" data-i18n-title="zoomIn" title="Zoom in">+</button>
+      </div>
+      <button id="btn-zoom" type="button" aria-expanded="false" aria-controls="zoom-controls">1&times;</button>
+    </div>
     <div id="overlay" class="overlay"><span id="status-text"></span></div>
     <div id="battery" class="battery" role="status" hidden><span class="battery-icon"><span id="battery-fill"></span></span><span id="battery-text"></span></div>
   </div>

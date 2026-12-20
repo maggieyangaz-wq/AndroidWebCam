@@ -198,6 +198,58 @@ async function phoneTorch(page) {
   });
 }
 
+const X = '\u00D7'; // the "×" of zoom labels
+
+/** What the viewer's zoom control shows. */
+async function zoomShown(page) {
+  return page.evaluate(() => {
+    const z = document.getElementById('zoom');
+    const chip = document.getElementById('btn-zoom');
+    return {
+      visible: !z.hidden && chip.getBoundingClientRect().width > 0,
+      label: chip.textContent,
+      title: chip.title,
+      open: !document.getElementById('zoom-controls').hidden,
+      expanded: chip.getAttribute('aria-expanded'),
+      zoomed: chip.classList.contains('zoomed'),
+      inStage: document.getElementById('stage').contains(z),
+      outDisabled: document.getElementById('zoom-out').disabled,
+    };
+  });
+}
+
+/** Waits until the zoom chip shows label (e.g. "2×"). */
+async function waitForZoom(page, label, ms = 8000) {
+  return page.waitForFunction((want) => !document.getElementById('zoom').hidden && document.getElementById('btn-zoom').textContent === want,
+    label, { timeout: ms }).then(() => true, () => false);
+}
+
+/** The zoom ratio as the phone reports it to logged-in viewers (null: none). */
+async function phoneZoomRatio(page) {
+  return page.evaluate(async () => {
+    const info = await (await fetch('/api/status', { cache: 'no-store' })).json();
+    return info.zoom ? info.zoom.ratio : null;
+  });
+}
+
+/** Waits until the phone reports the zoom ratio (the chip shows a change at once, the phone a moment later). */
+async function waitForPhoneZoom(page, ratio, ms = 8000) {
+  for (const end = Date.now() + ms; Date.now() < end; await page.waitForTimeout(200)) {
+    if ((await phoneZoomRatio(page)) === ratio) return true;
+  }
+  return false;
+}
+
+/** Moves the zoom slider to ratio, like a finger or the mouse (the dev server zooms 1×–8×). */
+async function slideZoom(page, ratio) {
+  await page.evaluate((r) => {
+    const slider = document.getElementById('zoom-slider');
+    slider.value = String(Math.round(1000 * Math.log(r) / Math.log(8)));
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+    slider.dispatchEvent(new Event('change', { bubbles: true }));
+  }, ratio);
+}
+
 /** Starts a recording, records for ms, and returns the saved file (the stop button saves it). */
 async function record(page, ms) {
   await page.click('#btn-record');
@@ -263,6 +315,27 @@ async function record(page, ms) {
       await page.screenshot({ path: `${outDir}/viewer-flashlight-on.png` });
       await page.click('#btn-torch');
       check('flashlight button turns it off again', (await waitForTorch(page, false)) && (await phoneTorch(page)) === false);
+      // The camera's zoom: a "1×" chip on the picture (stays in fullscreen); a tap opens − / slider / +.
+      await page.waitForSelector('#zoom:not([hidden])', { timeout: 10000 }).catch(() => {});
+      let zoom = await zoomShown(page);
+      check('zoom chip "1×" on the picture, in Chinese', zoom.visible && zoom.label === '1' + X && zoom.title === '缩放 1×（点一下调整）' &&
+        zoom.inStage && !zoom.open && !zoom.zoomed, JSON.stringify(zoom));
+      await page.click('#btn-zoom');
+      zoom = await zoomShown(page);
+      check('a tap on the chip opens the zoom controls', zoom.open && zoom.expanded === 'true' && zoom.outDisabled, JSON.stringify(zoom));
+      await page.click('#zoom-in');
+      check('+ zooms the phone\'s camera to 1.5×', (await waitForZoom(page, '1.5' + X)) && (await waitForPhoneZoom(page, 1.5)));
+      await page.click('#zoom-in');
+      check('+ again: 2×', (await waitForZoom(page, '2' + X)) && (await waitForPhoneZoom(page, 2)));
+      await slideZoom(page, 4);
+      check('the slider zooms to 4×', (await waitForZoom(page, '4' + X)) && (await waitForPhoneZoom(page, 4)) && (await zoomShown(page)).zoomed);
+      await page.screenshot({ path: `${outDir}/viewer-zoom.png` });
+      await page.click('#zoom-out');
+      check('− zooms out to 3×', (await waitForZoom(page, '3' + X)) && (await waitForPhoneZoom(page, 3)));
+      await slideZoom(page, 1);
+      check('back to 1×', (await waitForZoom(page, '1' + X)) && (await waitForPhoneZoom(page, 1)) && (await zoomShown(page)).outDisabled);
+      await page.click('#btn-zoom');
+      check('a second tap closes the zoom controls', !(await zoomShown(page)).open);
       if (mode === 'h264') {
         // Pictures are held briefly and drawn at the pace the phone took them: steady, about 30 per second.
         // Measured once playback has settled: in the first second a slow decoder may still skip ahead
@@ -426,6 +499,16 @@ async function record(page, ms) {
       check('phone without a flashlight: no flashlight button', !(await torchShown(page)).visible);
       await page.evaluate(() => window.__awcInject('{"type":"torch","on":false}'));
       check('flashlight button back, off', (await torchShown(page)).visible && (await torchShown(page)).pressed === 'false');
+      // The same for the zoom (moved in the app or by another viewer).
+      await page.waitForSelector('#zoom:not([hidden])', { timeout: 10000 }).catch(() => {});
+      await page.evaluate(() => window.__awcInject('{"type":"zoom","min":1,"max":8,"ratio":3}'));
+      check('zoom moved on the phone: the chip shows it', (await zoomShown(page)).label === '3' + X);
+      await page.evaluate(() => window.__awcInject('{"type":"zoom","ratio":null}'));
+      check('camera without zoom: no zoom control', !(await zoomShown(page)).visible);
+      await page.evaluate(() => window.__awcInject('{"type":"zoom","min":2,"max":1,"ratio":1}'));
+      check('invalid zoom message: no zoom control', !(await zoomShown(page)).visible);
+      await page.evaluate(() => window.__awcInject('{"type":"zoom","min":1,"max":8,"ratio":1}'));
+      check('zoom control back at 1×', (await zoomShown(page)).visible && (await zoomShown(page)).label === '1' + X);
 
       await page.route('**/api/status', (route) => route.abort());
       await page.evaluate(() => { window.__awcDrop = 'all'; });
@@ -437,6 +520,7 @@ async function record(page, ms) {
       check('phone gone: the last picture is removed', (await page.isHidden('#viewer')) && (await canvasBlank(page)));
       check('phone gone: no old battery value', await page.isHidden('#battery'));
       check('phone gone: no flashlight button', await page.isHidden('#btn-torch'));
+      check('phone gone: no zoom control', await page.isHidden('#zoom'));
       await page.screenshot({ path: `${outDir}/viewer-signal-lost.png` });
 
       await page.unroute('**/api/status');
@@ -446,6 +530,7 @@ async function record(page, ms) {
       await page.waitForSelector('#battery:not([hidden])', { timeout: 10000 }).catch(() => {});
       check('picture back: the battery is shown again', (await batteryShown(page)).text === '手机电量 76%');
       check('picture back: the flashlight button again', await waitForTorch(page, false, 10000));
+      check('picture back: the zoom control again', await waitForZoom(page, '1' + X, 10000));
 
       await page.route('**/api/status', (route) => route.abort());
       await page.evaluate(() => { window.__awcDrop = 'all'; });
@@ -496,6 +581,7 @@ async function record(page, ms) {
       check('MJPEG: the last picture is removed', !(await page.getAttribute('#mjpeg', 'src')));
       check('MJPEG: phone gone, no old battery value', await page.isHidden('#battery'));
       check('MJPEG: phone gone, no flashlight button', await page.isHidden('#btn-torch'));
+      check('MJPEG: phone gone, no zoom control', await page.isHidden('#zoom'));
       check('no CSP violations or script errors (MJPEG signal)', problems.length === 0, problems.join(' | '));
       await context.close();
     }
@@ -525,6 +611,43 @@ async function record(page, ms) {
       await a.page.waitForSelector('.toast', { timeout: 5000 }).catch(() => {});
       check('switch refused: notice, button unchanged', (await a.page.textContent('body')).includes('没能开关手机的闪光灯') && (await waitForTorch(a.page, false, 3000)));
       await a.page.unroute('**/api/torch');
+
+      // The zoom, the same way: H.264 viewer zooms, the MJPEG viewer follows, and back.
+      check('both viewers show the zoom at 1×', (await waitForZoom(a.page, '1' + X)) && (await waitForZoom(b.page, '1' + X)));
+      const zoomSent = [];
+      a.page.on('request', (r) => { if (r.method() === 'POST' && r.url().endsWith('/api/zoom')) zoomSent.push(r.postData()); });
+      await a.page.click('#btn-zoom');
+      await slideZoom(a.page, 3);
+      check('H.264 viewer zooms to 3×', await waitForZoom(a.page, '3' + X));
+      check('the zoom goes only to the phone: POST /api/zoom {"ratio":3}', zoomSent.length === 1 && zoomSent[0] === '{"ratio":3}', zoomSent.join(' | '));
+      check('MJPEG viewer sees 3× within seconds', await waitForZoom(b.page, '3' + X));
+      check('MJPEG: zoom title in English', (await zoomShown(b.page)).title === 'Zoom 3× (tap to adjust)');
+      await b.page.click('#btn-zoom');
+      await b.page.click('#zoom-out');
+      check('MJPEG viewer zooms out to 2×', await waitForZoom(b.page, '2' + X));
+      check('H.264 viewer sees 2× within seconds (pushed by the phone)', await waitForZoom(a.page, '2' + X, 4000));
+      // Moving the slider quickly: one request at a time, the last position wins.
+      zoomSent.length = 0;
+      await a.page.evaluate(() => {
+        const slider = document.getElementById('zoom-slider');
+        for (const position of [100, 200, 300, 400, 500, 600]) {
+          slider.value = String(position);
+          slider.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        slider.value = '0';
+        slider.dispatchEvent(new Event('input', { bubbles: true }));
+        slider.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      check('quick slider moves end at the last position (1×) on the phone', (await waitForZoom(a.page, '1' + X)) && (await waitForPhoneZoom(a.page, 1)));
+      check('quick slider moves: few requests, the last one 1×', zoomSent.length >= 1 && zoomSent.length <= 3 && zoomSent[zoomSent.length - 1] === '{"ratio":1}',
+        zoomSent.join(' | '));
+      // The phone refuses (e.g. the session ended): a notice, and the phone's actual zoom is shown again.
+      await a.page.route('**/api/zoom', (route) => route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"unauthorized"}' }));
+      await a.page.click('#zoom-in');
+      await a.page.waitForTimeout(500);
+      check('zoom refused: notice, the phone\'s zoom shown again', (await a.page.textContent('body')).includes('没能调整手机的缩放') && (await waitForZoom(a.page, '1' + X, 4000)));
+      await a.page.unroute('**/api/zoom');
+      check('MJPEG viewer back at 1×', await waitForZoom(b.page, '1' + X));
       check('no CSP violations or script errors (flashlight)', a.problems.length === 0 && b.problems.length === 0, [...a.problems, ...b.problems].join(' | '));
       await a.context.close();
       await b.context.close();
@@ -664,6 +787,18 @@ async function record(page, ms) {
         return b.width > 0 && b.left >= s.left && b.right <= s.right && b.top >= s.top && b.bottom <= s.bottom;
       });
       check('phone screen: the battery fits on the picture', fits);
+      await page.waitForSelector('#zoom:not([hidden])', { timeout: 10000 }).catch(() => {});
+      await page.click('#btn-zoom');
+      const zoomFits = await page.evaluate(() => {
+        const s = document.getElementById('stage').getBoundingClientRect();
+        return ['btn-zoom', 'zoom-out', 'zoom-slider', 'zoom-in'].every((id) => {
+          const r = document.getElementById(id).getBoundingClientRect();
+          return r.width >= 24 && r.left >= s.left && r.right <= s.right && r.top >= s.top && r.bottom <= s.bottom;
+        });
+      });
+      check('phone screen: the zoom controls fit on the picture', zoomFits);
+      await page.screenshot({ path: `${outDir}/viewer-zoom-phone.png` });
+      await page.click('#btn-zoom');
       await page.click('#btn-record');
       await page.waitForSelector('#rec-status:not([hidden])');
       off = await buttonsOnScreen();

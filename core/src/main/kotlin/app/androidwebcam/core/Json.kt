@@ -55,4 +55,15 @@ object Json {
         }
         return regex.find(json)?.groupValues?.get(1)?.toBooleanStrict()
     }
+
+    private val numberFieldCache = HashMap<String, Regex>()
+
+    /** Extracts a top-level number field from a small JSON document (null: missing, not a number or not finite). */
+    @Synchronized
+    fun numberField(json: String, name: String): Double? {
+        val regex = numberFieldCache.getOrPut(name) {
+            Regex("\"" + Regex.escape(name) + "\"\\s*:\\s*(-?(?:0|[1-9][0-9]{0,8})(?:\\.[0-9]{1,9})?(?:[eE][+-]?[0-9]{1,3})?)(?=\\s*[,}])")
+        }
+        return regex.find(json)?.groupValues?.get(1)?.toDoubleOrNull()?.takeIf { it.isFinite() }
+    }
 }

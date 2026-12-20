@@ -4,6 +4,7 @@ import app.androidwebcam.core.auth.AccessControl
 import app.androidwebcam.core.server.Battery
 import app.androidwebcam.core.server.Torch
 import app.androidwebcam.core.server.WebCamServer
+import app.androidwebcam.core.server.Zoom
 import app.androidwebcam.core.stream.AudioConfig
 import app.androidwebcam.core.stream.AudioFrame
 import app.androidwebcam.core.stream.Avc
@@ -18,7 +19,8 @@ import java.io.File
  * Development server used for browser end-to-end tests of the viewer. Only loopback
  * clients are accepted; https://dock.test may embed the viewer (stands in for LinkDock). Writes {"code": ..., "pair": ..., "fingerprint": ..., "pin": ...} to the info file.
  * With an AAC file (ADTS), its sound is sent next to the picture like the phone's microphone.
- * The phone's battery is always 76 %, not charging. The phone has a flashlight, off at the start.
+ * The phone's battery is always 76 %, not charging. The phone has a flashlight, off at the start,
+ * and zooms from 1× to 8× (1× at the start).
  */
 fun main(args: Array<String>) {
     require(args.size in 4..5) { "usage: <port> <file.h264> <jpegDir> <infoJsonOut> [file.aac]" }
@@ -44,6 +46,16 @@ fun main(args: Array<String>) {
             override fun set(on: Boolean): Boolean {
                 this.on = on
                 return on
+            }
+        },
+        zoom = object : Zoom.Control {
+            @Volatile private var ratio = 1f
+
+            override fun state(): Zoom = Zoom(1f, 8f, ratio)
+
+            override fun set(ratio: Float): Zoom {
+                this.ratio = ratio.coerceIn(1f, 8f)
+                return state()
             }
         },
     )
