@@ -22,6 +22,7 @@ import app.androidwebcam.core.auth.SecurityEvent
 import app.androidwebcam.core.cloud.RelayClient
 import app.androidwebcam.core.server.Torch
 import app.androidwebcam.core.server.WebCamServer
+import app.androidwebcam.core.server.Zoom
 import app.androidwebcam.core.stream.StreamHub
 import app.androidwebcam.core.tls.IdentityKeyManager
 import app.androidwebcam.encoder.AudioEncoder
@@ -137,6 +138,7 @@ class StreamSession(
                 aiKeys = keys,
                 battery = { battery.current },
                 torch = viewerTorch,
+                zoom = viewerZoom,
             )
             // A previous session may still be releasing the port for a moment.
             var bound = false
@@ -389,8 +391,28 @@ class StreamSession(
     }
 
     fun setZoom(ratio: Float) {
+        if (stopped) return
         pipeline?.setZoom(ratio)
         StreamController.update { it.copy(zoom = ratio.coerceIn(it.zoomMin, it.zoomMax)) }
+    }
+
+    /**
+     * The zoom for the viewer page: the same slider as in the app (both show the same value).
+     * Called from server threads, only for logged-in viewers in the network.
+     */
+    private val viewerZoom = object : Zoom.Control {
+        override fun state(): Zoom? {
+            if (stopped) return null
+            val s = StreamController.state.value
+            if (s.phase != Phase.RUNNING || s.zoomMax <= s.zoomMin + 0.01f) return null
+            return Zoom(s.zoomMin, s.zoomMax, s.zoom.coerceIn(s.zoomMin, s.zoomMax))
+        }
+
+        override fun set(ratio: Float): Zoom? {
+            if (state() == null || !ratio.isFinite()) return null
+            setZoom(ratio)
+            return state()
+        }
     }
 
     fun disconnectAllAndRotateCode() {

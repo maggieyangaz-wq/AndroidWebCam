@@ -78,3 +78,16 @@ body.immersive #toolbar { display: none; }
 #battery-fill { display: block; width: 0; height: 100%; border-radius: 1px; background: currentColor; }
 .battery.charging { color: var(--accent); }
 .battery.low { color: var(--danger); }
+/* The camera's zoom: a "1×" chip on the picture (like camera apps), tap it for the slider; stays in fullscreen. */
+.zoom { position: absolute; right: calc(10px + env(safe-area-inset-right)); bottom: 10px; display: flex; align-items: center; gap: 6px; max-width: calc(100% - 20px); }
+body.immersive .zoom { bottom: calc(10px + env(safe-area-inset-bottom)); }
+.zoom-controls { display: flex; align-items: center; gap: 2px; min-width: 0; padding: 2px 4px; border-radius: 999px; background: rgba(0, 0, 0, .55); }
+.zoom button { flex: none; background: rgba(0, 0, 0, .55); color: var(--text); font-size: 14px; font-weight: 700; line-height: 1; padding: 9px 12px;
+  border-radius: 999px; min-width: 48px; font-variant-numeric: tabular-nums; }
+.zoom-controls button { background: transparent; font-size: 20px; padding: 6px 10px; min-width: 0; }
+.zoom button:hover { background: rgba(255, 255, 255, .12); }
+#zoom-slider { width: 200px; min-width: 60px; flex: 1 1 auto; accent-color: var(--accent); }
+#btn-zoom.zoomed { color: var(--accent); }
+#btn-zoom[aria-expanded="true"] { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .5); }
+/* The status text moves up so that it never covers the zoom control. */
+#zoom:not([hidden]) ~ .overlay { bottom: 62px; }
