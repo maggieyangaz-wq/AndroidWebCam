@@ -20,6 +20,7 @@ import app.androidwebcam.core.auth.AccessControl
 import app.androidwebcam.core.auth.AiKeys
 import app.androidwebcam.core.auth.SecurityEvent
 import app.androidwebcam.core.cloud.RelayClient
+import app.androidwebcam.core.server.Torch
 import app.androidwebcam.core.server.WebCamServer
 import app.androidwebcam.core.stream.StreamHub
 import app.androidwebcam.core.tls.IdentityKeyManager
@@ -135,6 +136,7 @@ class StreamSession(
                 logger,
                 aiKeys = keys,
                 battery = { battery.current },
+                torch = viewerTorch,
             )
             // A previous session may still be releasing the port for a moment.
             var bound = false
@@ -363,8 +365,27 @@ class StreamSession(
     }
 
     fun setTorch(on: Boolean) {
+        if (stopped) return
         pipeline?.setTorch(on)
         StreamController.update { it.copy(torchOn = on && it.torchAvailable) }
+    }
+
+    /**
+     * The flashlight for the viewer page: the same switch as in the app (both show the same state).
+     * Called from server threads, only for logged-in viewers in the network.
+     */
+    private val viewerTorch = object : Torch {
+        override fun state(): Boolean? {
+            if (stopped) return null
+            val s = StreamController.state.value
+            return if (s.phase == Phase.RUNNING && s.torchAvailable) s.torchOn else null
+        }
+
+        override fun set(on: Boolean): Boolean? {
+            if (state() == null) return null
+            setTorch(on)
+            return state()
+        }
     }
 
     fun setZoom(ratio: Float) {

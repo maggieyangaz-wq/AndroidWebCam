@@ -3,6 +3,7 @@ package app.androidwebcam.core
 import app.androidwebcam.core.auth.AccessControl
 import app.androidwebcam.core.http.WebSocket
 import app.androidwebcam.core.server.Battery
+import app.androidwebcam.core.server.Torch
 import app.androidwebcam.core.server.WebCamServer
 import app.androidwebcam.core.stream.AudioConfig
 import app.androidwebcam.core.stream.AudioFrame
@@ -31,6 +32,9 @@ class ServerIntegrationTest {
     private val snapshots = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val aiKeys = app.androidwebcam.core.auth.AiKeys()
     @Volatile private var battery: Battery? = null
+    /** The phone's flashlight as the app reports it (null: none); switches are recorded. */
+    @Volatile private var torchOn: Boolean? = null
+    private val torchSwitches = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
     private lateinit var server: WebCamServer
     private lateinit var host: String
 
@@ -49,6 +53,16 @@ class ServerIntegrationTest {
             },
             aiKeys = aiKeys,
             battery = { battery },
+            torch = object : Torch {
+                override fun state(): Boolean? = torchOn
+
+                override fun set(on: Boolean): Boolean? {
+                    if (torchOn == null) return null
+                    torchSwitches.add(on)
+                    torchOn = on
+                    return on
+                }
+            },
         )
         server.start()
         host = "127.0.0.1:${server.port}"
@@ -426,6 +440,69 @@ class ServerIntegrationTest {
                 fail("percent $bad must be refused")
             } catch (expected: IllegalArgumentException) {
             }
+        }
+    }
+
+    @Test
+    fun viewersSwitchThePhonesFlashlight() {
+        val cookie = connect().use { login(it) }
+        val viewer = mapOf("Cookie" to cookie, "Origin" to "https://$host", "Content-Type" to "application/json")
+        connect().use { c ->
+            // No flashlight: no button, nothing to switch.
+            assertTrue(c.request("GET", "/api/status", host, mapOf("Cookie" to cookie)).text.contains("\"torch\":null"))
+            assertEquals(409, c.request("POST", "/api/torch", host, viewer, "{\"on\":true}").status)
+            torchOn = false
+            assertTrue(c.request("GET", "/api/status", host, mapOf("Cookie" to cookie)).text.contains("\"torch\":{\"on\":false}"))
+
+            val on = c.request("POST", "/api/torch", host, viewer, "{\"on\":true}")
+            assertEquals(200, on.status)
+            assertEquals("{\"on\":true}", on.text)
+            assertEquals(true, torchOn)
+            assertTrue(c.request("GET", "/api/status", host, mapOf("Cookie" to cookie)).text.contains("\"torch\":{\"on\":true}"))
+            assertEquals("{\"on\":false}", c.request("POST", "/api/torch", host, viewer, "{ \"on\" : false }").text)
+            assertEquals(false, torchOn)
+            assertEquals(listOf(true, false), torchSwitches.toList())
+
+            // Only logged-in viewers, from the viewer page itself, with a clear request.
+            assertEquals(401, c.request("POST", "/api/torch", host, viewer - "Cookie", "{\"on\":true}").status)
+            assertEquals(403, c.request("POST", "/api/torch", host, viewer - "Origin", "{\"on\":true}").status)
+            assertEquals(403, c.request("POST", "/api/torch", host, viewer + ("Origin" to "https://evil.example"), "{\"on\":true}").status)
+            assertEquals(403, c.request("POST", "/api/torch", host, viewer + ("Sec-Fetch-Site" to "cross-site"), "{\"on\":true}").status)
+            assertEquals(415, c.request("POST", "/api/torch", host, viewer + ("Content-Type" to "text/plain"), "{\"on\":true}").status)
+            for (bad in listOf("{}", "{\"on\":\"true\"}", "{\"on\":1}", "{\"on\":truex}", "{\"off\":true}")) {
+                assertEquals(bad, 400, c.request("POST", "/api/torch", host, viewer, bad).status)
+            }
+            assertEquals(405, c.request("GET", "/api/torch", host, mapOf("Cookie" to cookie)).status)
+            // An AI access key takes single pictures only: it cannot switch the flashlight.
+            val key = aiKeys.create(java.net.InetAddress.getByName("127.0.0.1"))
+            val ai = mapOf("Authorization" to "Bearer $key", "Origin" to "https://$host", "Content-Type" to "application/json")
+            assertEquals(401, c.request("POST", "/api/torch", host, ai, "{\"on\":true}").status)
+            assertEquals(listOf(true, false), torchSwitches.toList())
+
+            // Inside LinkDock (no cookies): the page's own token in the header.
+            val embedded = c.request("POST", "/api/login", host, viewer - "Cookie" + ("X-AWC-Embedded" to "1"), "{\"code\":\"${access.displayCode}\"}")
+            val token = Regex("\"session\":\"([A-Za-z0-9_-]+)\"").find(embedded.text)!!.groupValues[1]
+            assertEquals("{\"on\":true}", c.request("POST", "/api/torch", host, viewer - "Cookie" + ("X-AWC-Session" to token), "{\"on\":true}").text)
+            assertEquals(true, torchOn)
+        }
+        // Live (H.264) viewers see every change, also one made on the phone: at once, then when it changes.
+        connect().use { c ->
+            c.send(
+                "GET /ws HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                    "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+                    "Origin: https://$host\r\nCookie: $cookie\r\n\r\n",
+            )
+            assertEquals(101, c.readResponse(readBody = false).status)
+            assertEquals("{\"type\":\"torch\",\"on\":true}", String(readServerFrame(c).second))
+            torchOn = false // switched off on the phone
+            assertEquals("{\"type\":\"torch\",\"on\":false}", String(readServerFrame(c).second))
+            torchOn = null // the camera has no flashlight any more: the button goes away
+            assertEquals("{\"type\":\"torch\",\"on\":null}", String(readServerFrame(c).second))
+            // Unchanged: nothing more is sent (the next message is the answer to a ping 1.5 s later).
+            Thread.sleep(1_500)
+            WebSocket.writeMaskedFrame(c.output, WebSocket.OP_TEXT, "{\"type\":\"ping\"}".toByteArray(), java.security.SecureRandom())
+            c.output.flush()
+            assertEquals("{\"type\":\"pong\"}", String(readServerFrame(c).second))
         }
     }
 

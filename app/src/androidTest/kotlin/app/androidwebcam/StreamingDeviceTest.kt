@@ -289,6 +289,32 @@ class StreamingDeviceTest {
                 assertNotBlack("snapshot with an AI key (no viewer open, screen in black standby)", picture)
                 assertEquals("AI key · curl", StreamController.state.value.lastSnapshot?.client)
                 assertTrue(StreamController.state.value.aiKeys.any { it.address == host })
+
+                // The flashlight: logged-in viewers switch it like the switch in the app (both show the
+                // same state); an AI key cannot switch it.
+                fun shownTorch() = Regex("\"torch\":(null|\\{[^}]*\\})").find(c.request("GET", "/api/status", authority, mapOf("Cookie" to cookie)).text)?.groupValues?.get(1)
+                val viaAiKey = mapOf("Authorization" to "Bearer $key", "Origin" to "https://$authority", "Content-Type" to "application/json")
+                assertEquals(401, c.request("POST", "/api/torch", authority, viaAiKey, "{\"on\":true}").status)
+                if (state.torchAvailable) {
+                    assertEquals("{\"on\":false}", shownTorch())
+                    val on = c.request("POST", "/api/torch", authority, json, "{\"on\":true}")
+                    assertEquals(200, on.status)
+                    assertEquals("{\"on\":true}", on.text)
+                    assertTrue("the app's switch shows it on", StreamController.state.value.torchOn)
+                    assertEquals("{\"on\":true}", shownTorch())
+                    Thread.sleep(1_100) // at most one picture per second and address
+                    val lit = c.request("GET", "/api/snapshot", authority, mapOf("Cookie" to cookie))
+                    assertEquals("pictures keep coming with the flashlight on", 200, lit.status)
+                    StreamController.setTorch(false) // switched off in the app
+                    assertEquals("{\"on\":false}", shownTorch())
+                    log("flashlight: switched from the viewer page and in the app")
+                } else {
+                    assertEquals("null", shownTorch())
+                    assertEquals(409, c.request("POST", "/api/torch", authority, json, "{\"on\":true}").status)
+                    assertTrue(!StreamController.state.value.torchOn)
+                    log("flashlight: this camera has none (no button in the viewer page, switching refused)")
+                }
+
                 StreamController.revokeAiKeys()
                 assertTrue(StreamController.state.value.aiKeys.isEmpty())
                 assertEquals("single pictures never use the microphone", AudioState.STANDBY, StreamController.state.value.audio)

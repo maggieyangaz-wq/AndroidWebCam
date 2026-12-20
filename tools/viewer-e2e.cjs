@@ -168,6 +168,36 @@ async function batteryShown(page) {
   });
 }
 
+/** What the viewer's flashlight button shows. */
+async function torchShown(page) {
+  return page.evaluate(() => {
+    const b = document.getElementById('btn-torch');
+    return {
+      visible: !b.hidden && b.getBoundingClientRect().width > 0,
+      pressed: b.getAttribute('aria-pressed'),
+      lit: b.classList.contains('on'),
+      title: b.title,
+      disabled: b.disabled,
+    };
+  });
+}
+
+/** Waits until the flashlight button shows the phone's flashlight on (true) or off (false). */
+async function waitForTorch(page, on, ms = 8000) {
+  return page.waitForFunction((want) => {
+    const b = document.getElementById('btn-torch');
+    return !b.hidden && !b.disabled && b.getAttribute('aria-pressed') === String(want) && b.classList.contains('on') === want;
+  }, on, { timeout: ms }).then(() => true, () => false);
+}
+
+/** The flashlight as the phone reports it to logged-in viewers: true, false, or null (none). */
+async function phoneTorch(page) {
+  return page.evaluate(async () => {
+    const info = await (await fetch('/api/status', { cache: 'no-store' })).json();
+    return info.torch ? info.torch.on : null;
+  });
+}
+
 /** Starts a recording, records for ms, and returns the saved file (the stop button saves it). */
 async function record(page, ms) {
   await page.click('#btn-record');
@@ -222,6 +252,17 @@ async function record(page, ms) {
       check("the phone's battery shown on the picture (stays in fullscreen)",
         battery.visible && battery.text === '手机电量 76%' && battery.fill === '76%' && battery.title === '推流手机的电量：76%' &&
         !battery.low && !battery.charging && battery.inStage, JSON.stringify(battery));
+      // The phone's flashlight: a button next to the sound, off at the start; it switches the phone's own flashlight.
+      await page.waitForSelector('#btn-torch:not([hidden])', { timeout: 10000 }).catch(() => {});
+      let torch = await torchShown(page);
+      check('flashlight button shown, off, in Chinese', torch.visible && torch.pressed === 'false' && !torch.lit && torch.title === '打开手机闪光灯' &&
+        (await page.evaluate(() => document.getElementById('btn-sound').nextElementSibling.id)) === 'btn-torch', JSON.stringify(torch));
+      await page.click('#btn-torch');
+      check('flashlight button turns the phone\'s flashlight on', (await waitForTorch(page, true)) && (await phoneTorch(page)) === true &&
+        (await torchShown(page)).title === '闪光灯已打开（点一下关闭）', JSON.stringify(await torchShown(page)));
+      await page.screenshot({ path: `${outDir}/viewer-flashlight-on.png` });
+      await page.click('#btn-torch');
+      check('flashlight button turns it off again', (await waitForTorch(page, false)) && (await phoneTorch(page)) === false);
       if (mode === 'h264') {
         // Pictures are held briefly and drawn at the pace the phone took them: steady, about 30 per second.
         // Measured once playback has settled: in the first second a slow decoder may still skip ahead
@@ -377,6 +418,14 @@ async function record(page, ms) {
         battery.title === '推流手机的电量：100%，正在充电', JSON.stringify(battery));
       await page.evaluate(() => window.__awcInject('{"type":"battery","percent":"x"}'));
       check('invalid battery message: nothing shown', !(await batteryShown(page)).visible);
+      // The phone reports its flashlight (also when switched on the phone itself): the button follows.
+      await page.waitForSelector('#btn-torch:not([hidden])', { timeout: 10000 }).catch(() => {});
+      await page.evaluate(() => window.__awcInject('{"type":"torch","on":true}'));
+      check('flashlight switched on the phone: the button shows it on', (await torchShown(page)).pressed === 'true');
+      await page.evaluate(() => window.__awcInject('{"type":"torch","on":null}'));
+      check('phone without a flashlight: no flashlight button', !(await torchShown(page)).visible);
+      await page.evaluate(() => window.__awcInject('{"type":"torch","on":false}'));
+      check('flashlight button back, off', (await torchShown(page)).visible && (await torchShown(page)).pressed === 'false');
 
       await page.route('**/api/status', (route) => route.abort());
       await page.evaluate(() => { window.__awcDrop = 'all'; });
@@ -387,6 +436,7 @@ async function record(page, ms) {
         /信号已断开.*需要重新连接/.test(message) && Date.now() - since < 12000, `${Date.now() - since} ms: ${message}`);
       check('phone gone: the last picture is removed', (await page.isHidden('#viewer')) && (await canvasBlank(page)));
       check('phone gone: no old battery value', await page.isHidden('#battery'));
+      check('phone gone: no flashlight button', await page.isHidden('#btn-torch'));
       await page.screenshot({ path: `${outDir}/viewer-signal-lost.png` });
 
       await page.unroute('**/api/status');
@@ -395,6 +445,7 @@ async function record(page, ms) {
       check('session kept by the phone: the picture comes back by itself', (await waitForPicture(page)) === 'h264');
       await page.waitForSelector('#battery:not([hidden])', { timeout: 10000 }).catch(() => {});
       check('picture back: the battery is shown again', (await batteryShown(page)).text === '手机电量 76%');
+      check('picture back: the flashlight button again', await waitForTorch(page, false, 10000));
 
       await page.route('**/api/status', (route) => route.abort());
       await page.evaluate(() => { window.__awcDrop = 'all'; });
@@ -444,9 +495,41 @@ async function record(page, ms) {
         `${Date.now() - since} ms: ${message}`);
       check('MJPEG: the last picture is removed', !(await page.getAttribute('#mjpeg', 'src')));
       check('MJPEG: phone gone, no old battery value', await page.isHidden('#battery'));
+      check('MJPEG: phone gone, no flashlight button', await page.isHidden('#btn-torch'));
       check('no CSP violations or script errors (MJPEG signal)', problems.length === 0, problems.join(' | '));
       await context.close();
     }
+    // 7b) The flashlight is the phone's: two viewers (live H.264 and compatibility mode) see the same
+    //     state, whoever switched it. The switch request goes only to the phone itself.
+    {
+      const a = await newPage(browser, { locale: 'zh-CN' });
+      const b = await newPage(browser, { locale: 'en-US' });
+      await b.context.addInitScript(() => { delete window.VideoDecoder; delete window.EncodedVideoChunk; });
+      await loginWithCode(a.page, info.code);
+      await loginWithCode(b.page, info.code);
+      check('flashlight test: H.264 and MJPEG viewers', (await waitForPicture(a.page)) === 'h264' && (await waitForPicture(b.page)) === 'mjpeg');
+      check('both viewers show the flashlight off', (await waitForTorch(a.page, false)) && (await waitForTorch(b.page, false)));
+      const sent = [];
+      a.page.on('request', (r) => { if (r.method() === 'POST') sent.push(`${r.url()} ${r.postData()}`); });
+      await a.page.click('#btn-torch');
+      check('H.264 viewer switches it on', await waitForTorch(a.page, true));
+      check('the switch goes only to the phone: POST /api/torch {"on":true}', sent.length === 1 && sent[0] === `${base}/api/torch {"on":true}`, sent.join(' | '));
+      check('MJPEG viewer sees it on within seconds', await waitForTorch(b.page, true));
+      check('MJPEG: button title in English', (await torchShown(b.page)).title === 'Flashlight on (tap to turn it off)');
+      await b.page.click('#btn-torch');
+      check('MJPEG viewer switches it off', await waitForTorch(b.page, false));
+      check('H.264 viewer sees it off within seconds (pushed by the phone)', await waitForTorch(a.page, false, 4000));
+      // The phone refuses the switch (e.g. the session ended): a notice, the button stays as it was.
+      await a.page.route('**/api/torch', (route) => route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"unauthorized"}' }));
+      await a.page.click('#btn-torch');
+      await a.page.waitForSelector('.toast', { timeout: 5000 }).catch(() => {});
+      check('switch refused: notice, button unchanged', (await a.page.textContent('body')).includes('没能开关手机的闪光灯') && (await waitForTorch(a.page, false, 3000)));
+      await a.page.unroute('**/api/torch');
+      check('no CSP violations or script errors (flashlight)', a.problems.length === 0 && b.problems.length === 0, [...a.problems, ...b.problems].join(' | '));
+      await a.context.close();
+      await b.context.close();
+    }
+
     // 8) Recording, only on this device (next to the snapshot button): the phone's H.264 stream is
     //    saved as an MP4 file as it arrives (no re-encoding). Nothing is sent anywhere while recording.
     {
