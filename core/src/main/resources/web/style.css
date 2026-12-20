@@ -66,6 +66,9 @@ body.immersive #toolbar { display: none; }
   #toolbar.recording .badge { display: none; }
 }
 #toolbar #btn-sound.muted { opacity: .75; }
+/* The phone's flashlight: lit up while it is on. */
+#toolbar #btn-torch.on { background: rgba(255, 214, 10, .3); box-shadow: inset 0 0 0 1px rgba(255, 214, 10, .55); }
+#toolbar #btn-torch:not(.on) { opacity: .75; }
 /* The phone's battery: top right on the picture, so it stays visible in fullscreen (not in snapshots or recordings). */
 .battery { position: absolute; top: calc(10px + env(safe-area-inset-top)); right: calc(10px + env(safe-area-inset-right)); display: flex; align-items: center; gap: 7px;
   padding: 4px 10px; border-radius: 999px; background: rgba(0, 0, 0, .55); color: var(--text); font-size: 13px; font-weight: 600;

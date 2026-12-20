@@ -64,6 +64,8 @@ class WebCamServer(
     private val aiKeys: AiKeys = AiKeys(),
     /** The phone's current battery for the viewer page (null: unknown). Called often: must be cheap. */
     private val battery: () -> Battery? = { null },
+    /** The phone's flashlight, switched by logged-in viewers (never by AI keys or the cloud relay). */
+    private val torch: Torch = Torch.NONE,
 ) {
     data class Options(
         val port: Int,
@@ -283,6 +285,7 @@ class WebCamServer(
             "/mjpeg" -> onlyGet(x) { mjpeg(x) }
             "/api/snapshot" -> onlyGet(x) { snapshot(x) }
             "/api/ai-key" -> onlyPost(x) { createAiKey(x) }
+            "/api/torch" -> onlyPost(x) { switchTorch(x) }
             else -> if (method == "GET" || method == "POST") respond(x, error(404)) else respond(x, error(405).header("Allow", "GET, POST"))
         }
     }
@@ -336,6 +339,8 @@ class WebCamServer(
             "pin" to Json.quote(identity.publicKeyPin),
             // Shown in the viewer page (compatibility mode reads it here, H.264 viewers get it pushed).
             "battery" to (currentBattery()?.json() ?: "null"),
+            // The flashlight button (null: no flashlight); H.264 viewers get changes pushed.
+            "torch" to Torch.json(currentTorch()),
         )
         return respond(x, HttpResponse(200).json(json))
     }
@@ -467,6 +472,7 @@ class WebCamServer(
         try {
             var lastAuthCheck = 0L
             var sentBattery: Battery? = null
+            var sentTorch: Boolean? = null // nothing sent yet: a phone without a flashlight sends nothing
             while (open.get() && running.get()) {
                 val now = monotonicMillis()
                 if (now - lastAuthCheck >= 1000) {
@@ -485,6 +491,17 @@ class WebCamServer(
                         synchronized(writeLock) {
                             watchdog.guard(socket) {
                                 WebSocket.writeFrame(out, WebSocket.OP_TEXT, batteryMessage(battery).toByteArray(Charsets.UTF_8))
+                                out.flush()
+                            }
+                        }
+                    }
+                    // The flashlight (switched here or on the phone): right after connecting, then whenever it changes.
+                    val torchNow = currentTorch()
+                    if (torchNow != sentTorch) {
+                        sentTorch = torchNow
+                        synchronized(writeLock) {
+                            watchdog.guard(socket) {
+                                WebSocket.writeFrame(out, WebSocket.OP_TEXT, torchMessage(torchNow).toByteArray(Charsets.UTF_8))
                                 out.flush()
                             }
                         }
@@ -614,7 +631,32 @@ class WebCamServer(
         return respond(x, HttpResponse(200).json(Json.obj("key" to Json.quote(key))))
     }
 
+    /**
+     * Turns the phone's flashlight on or off: {"on":true} or {"on":false}. Logged-in viewers only
+     * (a session, like the live video), same-origin; an AI access key cannot switch it.
+     */
+    private fun switchTorch(x: Exchange): Boolean {
+        authenticate(x) ?: return respond(x, unauthorized())
+        if (!sameOrigin(x)) return respond(x, error(403))
+        if (!isJson(x.request)) return respond(x, error(415))
+        val on = Json.booleanField(String(x.request.body, Charsets.UTF_8), "on") ?: return respond(x, error(400))
+        val state = try {
+            torch.set(on)
+        } catch (e: Exception) {
+            logger.w("flashlight could not be switched", e)
+            null
+        } ?: return respond(x, HttpResponse(409).json(Json.obj("error" to Json.quote("no-flashlight"))))
+        return respond(x, HttpResponse(200).json(Torch.json(state)))
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    /** Never fails the request or the stream: a flashlight that cannot be read is just not offered. */
+    private fun currentTorch(): Boolean? = try {
+        torch.state()
+    } catch (e: Exception) {
+        null
+    }
 
     /** Never fails the request or the stream: a battery that cannot be read is just not shown. */
     private fun currentBattery(): Battery? = try {
@@ -693,6 +735,12 @@ class WebCamServer(
         "type" to Json.quote("battery"),
         "percent" to battery.percent.toString(),
         "charging" to battery.charging.toString(),
+    )
+
+    /** {"type":"torch","on":true}; "on":null once the flashlight is no longer available. */
+    private fun torchMessage(state: Boolean?): String = Json.obj(
+        "type" to Json.quote("torch"),
+        "on" to state.toString(),
     )
 
     private fun audioConfigMessage(cfg: AudioConfig): String = Json.obj(

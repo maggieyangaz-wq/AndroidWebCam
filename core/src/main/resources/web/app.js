@@ -30,6 +30,9 @@
       battery: 'Phone battery {n}%',
       batteryTitle: 'Battery of the streaming phone: {n}%',
       batteryCharging: 'Battery of the streaming phone: {n}%, charging',
+      torchOff: 'Turn on the phone\'s flashlight',
+      torchOn: 'Flashlight on (tap to turn it off)',
+      torchFailed: 'The phone\'s flashlight could not be switched. Try again.',
       fullscreen: 'Fullscreen',
       logout: 'Disconnect',
       invalid: 'Wrong code. {n} attempt(s) left before a temporary lock.',
@@ -101,6 +104,9 @@
       battery: '手机电量 {n}%',
       batteryTitle: '推流手机的电量：{n}%',
       batteryCharging: '推流手机的电量：{n}%，正在充电',
+      torchOff: '打开手机闪光灯',
+      torchOn: '闪光灯已打开（点一下关闭）',
+      torchFailed: '没能开关手机的闪光灯，请再试一次。',
       fullscreen: '全屏',
       logout: '断开连接',
       invalid: '访问码错误，再错 {n} 次将被暂时锁定。',
@@ -177,6 +183,9 @@
   let audioPlayHead = 0;
   let audioHintShown = false;
   const BATTERY_LOW = 20; // percent: shown in red unless charging
+  let torchOn = null; // the phone's flashlight: true / false, null = none (no button)
+  let torchBusy = false; // a switch request is on its way
+  let torchSwitchedAt = 0; // when this viewer last switched it (older status answers are outdated)
 
   // Liveness. The phone answers every ping (H.264) or status request (MJPEG); without an answer for
   // SIGNAL_TIMEOUT_MS it is gone (Wi-Fi lost, streaming stopped, app ended): a phone that vanishes from
@@ -327,6 +336,7 @@
     $('btn-snapshot').addEventListener('click', snapshot);
     $('btn-record').addEventListener('click', toggleRecording);
     $('btn-sound').addEventListener('click', toggleSound);
+    $('btn-torch').addEventListener('click', toggleTorch);
     // Browsers start sound only after the viewer touched the page: any touch turns it on (unless muted).
     document.addEventListener('pointerdown', () => { if (audioConfig && !audioMuted) startAudioOutput(); }, true);
     document.addEventListener('keydown', () => { if (audioConfig && !audioMuted) startAudioOutput(); }, true);
@@ -397,6 +407,7 @@
     stopRecording(t('recordEnded'));
     stopped = true;
     hideBattery();
+    showTorch(null);
     lastConfig = null;
     audioConfig = null;
     closeAudioDecoder();
@@ -473,7 +484,8 @@
   /** MJPEG has no answers of its own: the status request shows that the phone is still there. */
   async function checkMjpegSignal() {
     statusInFlight = true;
-    lastStatusCheck = Date.now();
+    const asked = Date.now();
+    lastStatusCheck = asked;
     try {
       const r = await fetchStatus();
       if (stopped || mode !== 'mjpeg') return;
@@ -482,7 +494,10 @@
       lastHeard = Date.now();
       let info = null;
       try { info = await r.json(); } catch (e) { /* not JSON */ }
-      if (!stopped && mode === 'mjpeg') showBattery(info && info.battery);
+      if (stopped || mode !== 'mjpeg') return;
+      showBattery(info && info.battery);
+      // An answer to a request sent before this viewer switched the flashlight shows the old state.
+      if (!torchBusy && asked >= torchSwitchedAt) showTorch(info && info.torch ? info.torch.on : null);
     } catch (e) {
       // no answer: lastHeard ages until the signal counts as lost
     } finally {
@@ -576,6 +591,7 @@
       closeAudioDecoder();
       updateSoundUi();
       hideBattery(); // sent again by the next connection
+      showTorch(null); // likewise
       if (stopped || mode !== 'h264') return;
       clearPicture();
       // The phone ended this session while it was watched (new access code).
@@ -621,6 +637,7 @@
     try { message = JSON.parse(text); } catch (e) { return; }
     if (message.type === 'audio-config' || message.type === 'audio-off') { onAudioConfig(message.type === 'audio-config' ? message : null); return; }
     if (message.type === 'battery') { showBattery(message); return; }
+    if (message.type === 'torch') { showTorch(message.on); return; }
     if (message.type !== 'config') return;
     lastConfig = message;
     if (recording && recording.kind === 'h264') recordConfig(message);
@@ -1004,6 +1021,53 @@
 
   function hideBattery() {
     $('battery').hidden = true;
+  }
+
+  // ------------------------------------------------------------- the phone's flashlight
+  //
+  // The same switch as in the app on the phone: the button shows whether it is on, also after someone
+  // switched it on the phone (pushed by the phone over H.264, read from the status requests in
+  // compatibility mode). No button while the phone has no flashlight or is not connected.
+
+  function showTorch(on) {
+    torchOn = !stopped && (on === true || on === false) ? on : null;
+    updateTorchUi();
+  }
+
+  function updateTorchUi() {
+    const button = $('btn-torch');
+    button.hidden = torchOn === null;
+    button.disabled = torchBusy;
+    button.classList.toggle('on', torchOn === true);
+    button.title = t(torchOn ? 'torchOn' : 'torchOff');
+    button.setAttribute('aria-label', button.title);
+    button.setAttribute('aria-pressed', torchOn ? 'true' : 'false');
+  }
+
+  async function toggleTorch() {
+    if (torchOn === null || torchBusy) return;
+    const generation = viewerGeneration;
+    torchBusy = true;
+    updateTorchUi();
+    try {
+      const r = await post('/api/torch', { on: !torchOn });
+      if (generation !== viewerGeneration || stopped) return;
+      let info = null;
+      try { info = await r.json(); } catch (e) { /* not JSON */ }
+      if (r.ok && info && typeof info.on === 'boolean') {
+        torchSwitchedAt = Date.now();
+        showTorch(info.on);
+      } else if (r.status === 409) {
+        showTorch(null); // the phone has no flashlight (any more)
+      } else {
+        toast(t('torchFailed')); // e.g. the session just ended: the liveness checks take it from here
+      }
+    } catch (e) {
+      if (generation === viewerGeneration && !stopped) toast(t('torchFailed'));
+    } finally {
+      torchBusy = false;
+      updateTorchUi();
+    }
   }
 
   // ------------------------------------------------------------- toolbar

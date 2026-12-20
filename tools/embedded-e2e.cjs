@@ -106,6 +106,15 @@ async function messages(page) {
       await frame.waitForSelector('#viewer:not([hidden])', { timeout: 10000 });
       const mode = await waitForPicture(frame);
       check('embedded viewer shows the H.264 picture', mode === 'h264', mode);
+      // The flashlight button works with the page's own token too (no cookie inside the dock page).
+      await frame.waitForSelector('#btn-torch:not([hidden])', { timeout: 10000 }).catch(() => {});
+      await frame.click('#btn-torch');
+      const lit = await frame.waitForFunction(() => document.getElementById('btn-torch').getAttribute('aria-pressed') === 'true', null, { timeout: 5000 })
+        .then(() => true, () => false);
+      await frame.click('#btn-torch');
+      const dark = await frame.waitForFunction(() => document.getElementById('btn-torch').getAttribute('aria-pressed') === 'false' &&
+        !document.getElementById('btn-torch').disabled, null, { timeout: 5000 }).then(() => true, () => false);
+      check('embedded viewer switches the phone\'s flashlight on and off', lit && dark);
       await page.waitForFunction(() => window.messages.some((m) => m.data && m.data.state === 'live'), null, { timeout: 5000 });
       check('the viewer tells the dock it is live', true);
       const stored = await frame.evaluate(() => sessionStorage.getItem('awc-session'));
