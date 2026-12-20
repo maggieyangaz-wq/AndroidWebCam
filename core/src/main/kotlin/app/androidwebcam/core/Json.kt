@@ -44,4 +44,15 @@ object Json {
         val value = regex.find(json)?.groupValues?.get(1) ?: return null
         return if (value.length <= maxLength) value else null
     }
+
+    private val booleanFieldCache = HashMap<String, Regex>()
+
+    /** Extracts a top-level true/false field from a small JSON document (null: missing or not a boolean). */
+    @Synchronized
+    fun booleanField(json: String, name: String): Boolean? {
+        val regex = booleanFieldCache.getOrPut(name) {
+            Regex("\"" + Regex.escape(name) + "\"\\s*:\\s*(true|false)(?=\\s*[,}])")
+        }
+        return regex.find(json)?.groupValues?.get(1)?.toBooleanStrict()
+    }
 }
