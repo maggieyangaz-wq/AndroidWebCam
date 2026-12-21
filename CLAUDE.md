@@ -58,6 +58,11 @@ release.yml), but they are tested.
   Downloads in the tests (Gradle, Maven, SDK, npm, Playwright) go through
   `tools/retry-download.sh`, which retries only network refusals (429/5xx, resets, timeouts).
 - No personal information (user names, GitHub account) in code, package names or the APK.
+  The repo is public, and so are its PR texts, workflow run names and logs. Keep out of all of them
+  anything that names or hints at the owner's private addresses (the relay host, the Cloudflare
+  account's workers.dev subdomain, LinkDock's address) or the owner's other apps; examples and tests
+  use `example.*` names. PR descriptions name no person. The owner will not change the relay host or
+  LinkDock's address to fix a leak (Dec 2026): never propose it.
 - Rear camera only, picture never mirrored; LAN only (mobile data, VPN and loopback refused);
   no analytics or ads. Microphone only for live sound to H.264 viewers in the LAN (setting "Sound",
   used only while someone watches the live video); AI agents, single pictures and the cloud relay

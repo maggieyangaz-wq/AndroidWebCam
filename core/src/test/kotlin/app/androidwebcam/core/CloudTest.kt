@@ -67,13 +67,13 @@ class CloudTest {
         // A certificate with DNS names, built like the phone's own (IP) certificates in tests.
         val cert = app.androidwebcam.core.tls.SelfSignedCertificate.create(
             kp.public, app.androidwebcam.core.tls.SelfSignedCertificate.softwareSigner(kp.private), emptyList(),
-            dnsNames = listOf("*.sp-example.workers.dev", "relay.example.org"),
+            dnsNames = listOf("*.account.example.net", "relay.example.org"),
         )
         val check = { host: String -> app.androidwebcam.core.cloud.RelayClient.Connector.certificateMatches(host, cert) }
-        assertTrue(check("awc-relay-1.sp-example.workers.dev"))
+        assertTrue(check("relay-1.account.example.net"))
         assertTrue(check("RELAY.example.org"))
-        assertFalse(check("a.b.sp-example.workers.dev")) // a wildcard covers one label only
-        assertFalse(check("sp-example.workers.dev"))
+        assertFalse(check("a.b.account.example.net")) // a wildcard covers one label only
+        assertFalse(check("account.example.net"))
         assertFalse(check("evil-relay.example.org"))
         assertFalse(check("relay.example.org.evil.com"))
     }
