@@ -3,6 +3,7 @@ package app.androidwebcam.service
 import android.annotation.SuppressLint
 import android.view.Surface
 import app.androidwebcam.core.cloud.RelayClient
+import app.androidwebcam.core.server.Focus
 import app.androidwebcam.core.server.WebCamServer
 import app.androidwebcam.net.LanNetworkMonitor
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,6 +54,9 @@ data class StreamState(
     val zoomMin: Float = 1f,
     val zoomMax: Float = 1f,
     val zoom: Float = 1f,
+    /** The camera can focus once and hold it (focus buttons shown); [focus] is where it stands. */
+    val focusAvailable: Boolean = false,
+    val focus: Focus = Focus.AUTO,
     val alerts: List<String> = emptyList(),
     val snapshotCount: Int = 0,
     val lastSnapshot: SnapshotRecord? = null,
@@ -109,6 +113,9 @@ object StreamController {
     fun setTorch(on: Boolean) { session?.setTorch(on) }
 
     fun setZoom(ratio: Float) { session?.setZoom(ratio) }
+
+    /** [lock] true: focus once on the middle and hold it; false: continuous autofocus. */
+    fun setFocus(lock: Boolean) { session?.setFocus(lock) }
 
     fun disconnectAllAndRotateCode() { session?.disconnectAllAndRotateCode() }
 

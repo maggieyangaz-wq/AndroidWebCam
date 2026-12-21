@@ -342,6 +342,40 @@ class StreamingDeviceTest {
                     log("zoom: this camera cannot zoom (no zoom control in the viewer page, changes refused)")
                 }
 
+                // The focus: logged-in viewers make the camera focus once on the middle and hold it, or go
+                // back to continuous autofocus, like the buttons in the app; an AI key cannot change it.
+                fun shownFocus() = Regex("\"focus\":(null|\\{[^}]*\\})").find(c.request("GET", "/api/status", authority, mapOf("Cookie" to cookie)).text)?.groupValues?.get(1)
+                assertEquals(401, c.request("POST", "/api/focus", authority, viaAiKey, "{\"lock\":true}").status)
+                if (state.focusAvailable) {
+                    assertEquals("{\"mode\":\"auto\"}", shownFocus())
+                    val focusing = c.request("POST", "/api/focus", authority, json, "{\"lock\":true}")
+                    assertEquals(200, focusing.status)
+                    assertTrue("focusing or already held: ${focusing.text}", focusing.text == "{\"mode\":\"focusing\"}" || focusing.text == "{\"mode\":\"locked\"}")
+                    // Held once the camera reports the focus done, at the latest after 3 s.
+                    val heldBy = SystemClock.elapsedRealtime() + 6_000
+                    while (shownFocus() != "{\"mode\":\"locked\"}" && SystemClock.elapsedRealtime() < heldBy) Thread.sleep(200)
+                    assertEquals("{\"mode\":\"locked\"}", shownFocus())
+                    assertEquals("the app shows the focus held", app.androidwebcam.core.server.Focus.LOCKED, StreamController.state.value.focus)
+                    Thread.sleep(1_100) // at most one picture per second and address
+                    val heldPicture = c.request("GET", "/api/snapshot", authority, mapOf("Cookie" to cookie))
+                    assertEquals("pictures keep coming with the focus held", 200, heldPicture.status)
+                    val heldBitmap = BitmapFactory.decodeByteArray(heldPicture.body, 0, heldPicture.body.size)
+                    assertTrue("picture with the focus held: a portrait JPEG", heldBitmap != null && heldBitmap.height > heldBitmap.width)
+                    assertEquals("{\"mode\":\"auto\"}", c.request("POST", "/api/focus", authority, json, "{\"lock\":false}").text)
+                    assertEquals(app.androidwebcam.core.server.Focus.AUTO, StreamController.state.value.focus)
+                    StreamController.setFocus(true) // focused in the app: the viewer page shows it too
+                    val appHeldBy = SystemClock.elapsedRealtime() + 6_000
+                    while (shownFocus() != "{\"mode\":\"locked\"}" && SystemClock.elapsedRealtime() < appHeldBy) Thread.sleep(200)
+                    assertEquals("{\"mode\":\"locked\"}", shownFocus())
+                    StreamController.setFocus(false)
+                    assertEquals("{\"mode\":\"auto\"}", shownFocus())
+                    log("focus: focused and held from the viewer page and in the app, back to autofocus")
+                } else {
+                    assertEquals("null", shownFocus())
+                    assertEquals(409, c.request("POST", "/api/focus", authority, json, "{\"lock\":true}").status)
+                    log("focus: this camera cannot focus on request (no focus buttons in the viewer page, changes refused)")
+                }
+
                 StreamController.revokeAiKeys()
                 assertTrue(StreamController.state.value.aiKeys.isEmpty())
                 assertEquals("single pictures never use the microphone", AudioState.STANDBY, StreamController.state.value.audio)

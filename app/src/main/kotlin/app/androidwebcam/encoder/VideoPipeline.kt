@@ -11,6 +11,7 @@ import app.androidwebcam.camera.BackCameras
 import app.androidwebcam.camera.CameraSource
 import app.androidwebcam.core.Logger
 import app.androidwebcam.core.Orientation
+import app.androidwebcam.core.server.Focus
 import app.androidwebcam.core.stream.StreamHub
 import app.androidwebcam.gl.GlRenderer
 import kotlin.math.roundToInt
@@ -29,6 +30,8 @@ class VideoPipeline(
         fun onCameraRunning()
         fun onCameraProblem(reason: String, recoverable: Boolean)
         fun onEncoderProblem(reason: String)
+        /** The camera's focus changed (camera thread). */
+        fun onFocusChanged(focus: Focus) {}
     }
 
     /** Clock of the frame timestamps; the sound uses it too. */
@@ -60,6 +63,7 @@ class VideoPipeline(
         cameraSource = CameraSource(context, camera, BackCameras.chooseFpsRange(chars, settings.fps), logger, object : CameraSource.Listener {
             override fun onCameraRunning() = listener.onCameraRunning()
             override fun onCameraProblem(reason: String, recoverable: Boolean) = listener.onCameraProblem(reason, recoverable)
+            override fun onFocusChanged(focus: Focus) = listener.onFocusChanged(focus)
         }).also { it.open(cameraSurface) }
         logger.i("capture ${capture.width}x${capture.height}, sensor ${camera.sensorOrientation}°, natural $natural")
     }
@@ -154,6 +158,9 @@ class VideoPipeline(
     fun setTorch(on: Boolean) = cameraSource?.setTorch(on)
 
     fun setZoom(ratio: Float) = cameraSource?.setZoom(ratio)
+
+    /** See [CameraSource.setFocus]. */
+    fun setFocus(lock: Boolean): Focus? = cameraSource?.setFocus(lock)
 
     fun stop() {
         cameraSource?.close() // stop the camera before its output surface goes away
