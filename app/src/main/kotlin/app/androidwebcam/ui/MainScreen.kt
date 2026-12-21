@@ -67,6 +67,7 @@ import app.androidwebcam.R
 import app.androidwebcam.StreamSettings
 import app.androidwebcam.camera.BackCamera
 import app.androidwebcam.camera.CameraKind
+import app.androidwebcam.core.server.Focus
 import app.androidwebcam.net.LanNetworkMonitor
 import app.androidwebcam.service.AudioState
 import app.androidwebcam.service.ErrorKind
@@ -450,7 +451,7 @@ private fun KeepAliveCard(
 
 @Composable
 private fun ControlsCard(state: StreamState) {
-    if (!state.torchAvailable && state.zoomMax <= state.zoomMin + 0.01f) return
+    if (!state.torchAvailable && state.zoomMax <= state.zoomMin + 0.01f && !state.focusAvailable) return
     InfoCard(stringResource(R.string.section_controls)) {
         if (state.torchAvailable) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -465,6 +466,20 @@ private fun ControlsCard(state: StreamState) {
                 onValueChange = { StreamController.setZoom(it) },
                 valueRange = state.zoomMin..state.zoomMax,
             )
+        }
+        if (state.focusAvailable) {
+            val mode = when (state.focus) {
+                Focus.AUTO -> stringResource(R.string.focus_auto)
+                Focus.FOCUSING -> stringResource(R.string.focus_focusing)
+                Focus.LOCKED -> stringResource(R.string.focus_locked)
+            }
+            Text(stringResource(R.string.label_focus, mode))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = { StreamController.setFocus(true) }) { Text(stringResource(R.string.focus_button)) }
+                if (state.focus != Focus.AUTO) {
+                    TextButton(onClick = { StreamController.setFocus(false) }) { Text(stringResource(R.string.focus_resume)) }
+                }
+            }
         }
     }
 }

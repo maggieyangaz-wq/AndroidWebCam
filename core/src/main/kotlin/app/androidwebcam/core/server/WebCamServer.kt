@@ -68,6 +68,8 @@ class WebCamServer(
     private val torch: Torch = Torch.NONE,
     /** The camera's zoom, changed by logged-in viewers (never by AI keys or the cloud relay). */
     private val zoom: Zoom.Control = Zoom.NONE,
+    /** The camera's focus, changed by logged-in viewers (never by AI keys or the cloud relay). */
+    private val focus: Focus.Control = Focus.NONE,
 ) {
     data class Options(
         val port: Int,
@@ -289,6 +291,7 @@ class WebCamServer(
             "/api/ai-key" -> onlyPost(x) { createAiKey(x) }
             "/api/torch" -> onlyPost(x) { switchTorch(x) }
             "/api/zoom" -> onlyPost(x) { setZoom(x) }
+            "/api/focus" -> onlyPost(x) { setFocus(x) }
             else -> if (method == "GET" || method == "POST") respond(x, error(404)) else respond(x, error(405).header("Allow", "GET, POST"))
         }
     }
@@ -346,6 +349,8 @@ class WebCamServer(
             "torch" to Torch.json(currentTorch()),
             // The zoom control (null: this camera cannot zoom); H.264 viewers get changes pushed.
             "zoom" to (currentZoom()?.json() ?: "null"),
+            // The focus buttons (null: this camera cannot focus); H.264 viewers get changes pushed.
+            "focus" to Focus.json(currentFocus()),
         )
         return respond(x, HttpResponse(200).json(json))
     }
@@ -479,6 +484,7 @@ class WebCamServer(
             var sentBattery: Battery? = null
             var sentTorch: Boolean? = null // nothing sent yet: a phone without a flashlight sends nothing
             var sentZoom: String? = null // likewise for a camera without zoom
+            var sentFocus: Focus? = null // likewise for a camera without autofocus
             while (open.get() && running.get()) {
                 val now = monotonicMillis()
                 if (now - lastAuthCheck >= 1000) {
@@ -519,6 +525,17 @@ class WebCamServer(
                         synchronized(writeLock) {
                             watchdog.guard(socket) {
                                 WebSocket.writeFrame(out, WebSocket.OP_TEXT, zoomMessage(zoomNow).toByteArray(Charsets.UTF_8))
+                                out.flush()
+                            }
+                        }
+                    }
+                    // The focus (changed here, by another viewer or on the phone): right after connecting, then whenever it changes.
+                    val focusNow = currentFocus()
+                    if (focusNow != sentFocus) {
+                        sentFocus = focusNow
+                        synchronized(writeLock) {
+                            watchdog.guard(socket) {
+                                WebSocket.writeFrame(out, WebSocket.OP_TEXT, focusMessage(focusNow).toByteArray(Charsets.UTF_8))
                                 out.flush()
                             }
                         }
@@ -685,7 +702,33 @@ class WebCamServer(
         return respond(x, HttpResponse(200).json(state.json()))
     }
 
+    /**
+     * Focuses the camera: {"lock":true} focuses once on the middle of the picture and holds it,
+     * {"lock":false} goes back to continuous autofocus. Logged-in viewers only (a session, like the
+     * live video), same-origin; an AI access key cannot change it.
+     */
+    private fun setFocus(x: Exchange): Boolean {
+        authenticate(x) ?: return respond(x, unauthorized())
+        if (!sameOrigin(x)) return respond(x, error(403))
+        if (!isJson(x.request)) return respond(x, error(415))
+        val lock = Json.booleanField(String(x.request.body, Charsets.UTF_8), "lock") ?: return respond(x, error(400))
+        val state = try {
+            focus.set(lock)
+        } catch (e: Exception) {
+            logger.w("focus could not be changed", e)
+            null
+        } ?: return respond(x, HttpResponse(409).json(Json.obj("error" to Json.quote("no-focus"))))
+        return respond(x, HttpResponse(200).json(Focus.json(state)))
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    /** Never fails the request or the stream: a focus that cannot be read is just not offered. */
+    private fun currentFocus(): Focus? = try {
+        focus.state()
+    } catch (e: Exception) {
+        null
+    }
 
     /** Never fails the request or the stream: a zoom that cannot be read is just not offered. */
     private fun currentZoom(): Zoom? = try {
@@ -785,6 +828,10 @@ class WebCamServer(
         "type" to Json.quote("torch"),
         "on" to state.toString(),
     )
+
+    /** {"type":"focus","mode":"locked"}; "mode":null once the camera can no longer focus. */
+    private fun focusMessage(state: Focus?): String =
+        "{\"type\":\"focus\",\"mode\":" + (if (state == null) "null" else "\"${state.json}\"") + "}"
 
     /** {"type":"zoom","min":1,"max":10,"ratio":2.5}; {"type":"zoom","ratio":null} once the camera cannot zoom. */
     private fun zoomMessage(zoomJson: String?): String =

@@ -91,3 +91,14 @@ body.immersive .zoom { bottom: calc(10px + env(safe-area-inset-bottom)); }
 #btn-zoom[aria-expanded="true"] { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .5); }
 /* The status text moves up so that it never covers the zoom control. */
 #zoom:not([hidden]) ~ .overlay { bottom: 62px; }
+/* The camera's focus: chips bottom left on the picture (the zoom is bottom right); stays in fullscreen. */
+.focus { position: absolute; left: calc(10px + env(safe-area-inset-left)); bottom: 10px; display: flex; align-items: center; gap: 6px; }
+body.immersive .focus { bottom: calc(10px + env(safe-area-inset-bottom)); }
+.focus button { flex: none; background: rgba(0, 0, 0, .55); color: var(--text); font-size: 14px; font-weight: 700; line-height: 1; padding: 9px 12px;
+  border-radius: 999px; min-width: 48px; }
+.focus button:hover { background: rgba(255, 255, 255, .12); }
+.focus button:disabled { opacity: .6; }
+#btn-focus.locked { color: var(--accent); }
+#focus:not([hidden]) ~ .overlay { bottom: 62px; }
+/* On a narrow screen the opened zoom controls need the whole width: the focus chips step aside meanwhile. */
+@media (max-width: 560px) { .zoom:has(.zoom-controls:not([hidden])) ~ .focus { display: none; } }

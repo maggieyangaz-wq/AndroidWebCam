@@ -2,6 +2,7 @@ package app.androidwebcam.core
 
 import app.androidwebcam.core.auth.AccessControl
 import app.androidwebcam.core.server.Battery
+import app.androidwebcam.core.server.Focus
 import app.androidwebcam.core.server.Torch
 import app.androidwebcam.core.server.WebCamServer
 import app.androidwebcam.core.server.Zoom
@@ -20,7 +21,8 @@ import java.io.File
  * clients are accepted; https://dock.test may embed the viewer (stands in for LinkDock). Writes {"code": ..., "pair": ..., "fingerprint": ..., "pin": ...} to the info file.
  * With an AAC file (ADTS), its sound is sent next to the picture like the phone's microphone.
  * The phone's battery is always 76 %, not charging. The phone has a flashlight, off at the start,
- * and zooms from 1× to 8× (1× at the start).
+ * and zooms from 1× to 8× (1× at the start). Its camera starts in continuous autofocus; focusing
+ * takes 0.6 s before the focus is locked.
  */
 fun main(args: Array<String>) {
     require(args.size in 4..5) { "usage: <port> <file.h264> <jpegDir> <infoJsonOut> [file.aac]" }
@@ -56,6 +58,24 @@ fun main(args: Array<String>) {
             override fun set(ratio: Float): Zoom {
                 this.ratio = ratio.coerceIn(1f, 8f)
                 return state()
+            }
+        },
+        focus = object : Focus.Control {
+            @Volatile private var mode = Focus.AUTO
+            @Volatile private var generation = 0
+
+            override fun state(): Focus = mode
+
+            override fun set(lock: Boolean): Focus {
+                val g = ++generation
+                mode = if (lock) Focus.FOCUSING else Focus.AUTO
+                if (lock) {
+                    Thread {
+                        Thread.sleep(600)
+                        if (generation == g) mode = Focus.LOCKED
+                    }.apply { isDaemon = true }.start()
+                }
+                return mode
             }
         },
     )

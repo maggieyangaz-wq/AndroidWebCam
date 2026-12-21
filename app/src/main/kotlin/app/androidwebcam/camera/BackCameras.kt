@@ -24,6 +24,13 @@ data class BackCamera(
     val zoomMin: Float,
     val zoomMax: Float,
     val continuousVideoAf: Boolean,
+    /** A lens that can focus on request (focus once, then hold it): not a fixed-focus lens. */
+    val canFocusOnce: Boolean = false,
+    /** How many focus areas the camera takes (0: it focuses where it likes). */
+    val maxFocusRegions: Int = 0,
+    /** Size of the sensor's active pixel area, in which focus areas are given (0: unknown). */
+    val activeWidth: Int = 0,
+    val activeHeight: Int = 0,
 )
 
 object BackCameras {
@@ -40,6 +47,9 @@ object BackCameras {
             val zoomRange: Range<Float>? = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             val maxDigital = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
             val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
+            val active = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            // A fixed-focus lens reports a minimum focus distance of 0 (or none).
+            val focusable = (chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f) > 0f
             result.add(
                 BackCamera(
                     id = id,
@@ -50,6 +60,10 @@ object BackCameras {
                     zoomMin = zoomRange?.lower?.coerceAtLeast(1f) ?: 1f,
                     zoomMax = (zoomRange?.upper ?: maxDigital).coerceAtLeast(1f).coerceAtMost(10f),
                     continuousVideoAf = CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO in afModes,
+                    canFocusOnce = focusable && CameraMetadata.CONTROL_AF_MODE_AUTO in afModes,
+                    maxFocusRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0,
+                    activeWidth = active?.width() ?: 0,
+                    activeHeight = active?.height() ?: 0,
                 ),
             )
         }

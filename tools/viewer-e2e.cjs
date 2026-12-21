@@ -198,6 +198,50 @@ async function phoneTorch(page) {
   });
 }
 
+/** What the viewer's focus chips show. */
+async function focusShown(page) {
+  return page.evaluate(() => {
+    const f = document.getElementById('focus');
+    const b = document.getElementById('btn-focus');
+    const auto = document.getElementById('btn-focus-auto');
+    const stage = document.getElementById('stage').getBoundingClientRect();
+    const box = b.getBoundingClientRect();
+    const zoom = document.getElementById('zoom').getBoundingClientRect();
+    return {
+      visible: !f.hidden && box.width > 0,
+      label: b.textContent,
+      title: b.title,
+      pressed: b.getAttribute('aria-pressed'),
+      held: b.classList.contains('locked'),
+      disabled: b.disabled,
+      autoVisible: !auto.hidden && auto.getBoundingClientRect().width > 0,
+      autoLabel: auto.textContent,
+      inStage: document.getElementById('stage').contains(f),
+      leftHalf: box.right <= stage.left + stage.width / 2,
+      // Never on top of the zoom chip (bottom right).
+      clearOfZoom: document.getElementById('zoom').hidden || f.getBoundingClientRect().right <= zoom.left,
+    };
+  });
+}
+
+/** Waits until the viewer shows the camera's focus as mode ('auto', 'focusing', 'locked'). */
+async function waitForFocus(page, mode, ms = 8000) {
+  const labels = { auto: ['对焦', 'Focus'], focusing: ['对焦中…', 'Focusing…'], locked: ['已锁定对焦', 'Focus held'] };
+  return page.waitForFunction((want) => {
+    const f = document.getElementById('focus');
+    const b = document.getElementById('btn-focus');
+    return !f.hidden && want.includes(b.textContent);
+  }, labels[mode], { timeout: ms }).then(() => true, () => false);
+}
+
+/** The focus as the phone reports it to logged-in viewers: 'auto', 'focusing', 'locked', or null (none). */
+async function phoneFocus(page) {
+  return page.evaluate(async () => {
+    const info = await (await fetch('/api/status', { cache: 'no-store' })).json();
+    return info.focus ? info.focus.mode : null;
+  });
+}
+
 const X = '\u00D7'; // the "×" of zoom labels
 
 /** What the viewer's zoom control shows. */
@@ -336,6 +380,30 @@ async function record(page, ms) {
       check('back to 1×', (await waitForZoom(page, '1' + X)) && (await waitForPhoneZoom(page, 1)) && (await zoomShown(page)).outDisabled);
       await page.click('#btn-zoom');
       check('a second tap closes the zoom controls', !(await zoomShown(page)).open);
+      // The camera's focus: "对焦" bottom left on the picture; a tap focuses once on the middle and holds it.
+      await page.waitForSelector('#focus:not([hidden])', { timeout: 10000 }).catch(() => {});
+      let focus = await focusShown(page);
+      check('focus chip "对焦" bottom left on the picture, in Chinese, in autofocus', focus.visible && focus.label === '对焦' &&
+        focus.pressed === 'false' && !focus.held && !focus.autoVisible && focus.inStage && focus.leftHalf && focus.clearOfZoom &&
+        focus.title.startsWith('摄像头正在自动对焦'), JSON.stringify(focus));
+      const focusPosts = [];
+      const onFocusPost = (r) => { if (r.method() === 'POST' && r.url().endsWith('/api/focus')) focusPosts.push(r.postData()); };
+      page.on('request', onFocusPost);
+      await page.click('#btn-focus');
+      check('a tap makes the phone focus and hold it', (await waitForFocus(page, 'locked')) && (await phoneFocus(page)) === 'locked',
+        JSON.stringify(await focusShown(page)));
+      focus = await focusShown(page);
+      check('focus held: shown highlighted, with "自动" next to it', focus.held && focus.pressed === 'true' && focus.autoVisible &&
+        focus.autoLabel === '自动' && focus.clearOfZoom, JSON.stringify(focus));
+      await page.screenshot({ path: `${outDir}/viewer-focus-held.png` });
+      await page.click('#btn-focus');
+      check('a second tap focuses again (held again)', await waitForFocus(page, 'locked'));
+      await page.click('#btn-focus-auto');
+      check('"自动" goes back to the camera\'s autofocus', (await waitForFocus(page, 'auto')) && (await phoneFocus(page)) === 'auto' &&
+        !(await focusShown(page)).autoVisible);
+      page.off('request', onFocusPost);
+      check('focus requests go only to the phone: {"lock":true} twice, then {"lock":false}',
+        focusPosts.join(' ') === '{"lock":true} {"lock":true} {"lock":false}', focusPosts.join(' | '));
       if (mode === 'h264') {
         // Pictures are held briefly and drawn at the pace the phone took them: steady, about 30 per second.
         // Measured once playback has settled: in the first second a slow decoder may still skip ahead
@@ -788,7 +856,26 @@ async function record(page, ms) {
       });
       check('phone screen: the battery fits on the picture', fits);
       await page.waitForSelector('#zoom:not([hidden])', { timeout: 10000 }).catch(() => {});
+      await page.waitForSelector('#focus:not([hidden])', { timeout: 10000 }).catch(() => {});
+      const focusFits = () => page.evaluate(() => {
+        const s = document.getElementById('stage').getBoundingClientRect();
+        const zoom = document.getElementById('btn-zoom').getBoundingClientRect();
+        return ['btn-focus', 'btn-focus-auto'].filter((id) => !document.getElementById(id).hidden).every((id) => {
+          const r = document.getElementById(id).getBoundingClientRect();
+          return r.width >= 24 && r.left >= s.left && r.right <= s.right && r.top >= s.top && r.bottom <= s.bottom && r.right <= zoom.left;
+        });
+      });
+      check('phone screen: the focus chip fits on the picture, clear of the zoom chip', await focusFits());
+      await page.click('#btn-focus');
+      check('phone screen: focus held', await waitForFocus(page, 'locked'));
+      check('phone screen: "已锁定对焦" and "自动" fit on the picture, clear of the zoom chip', (await focusShown(page)).autoVisible && (await focusFits()));
+      await page.screenshot({ path: `${outDir}/viewer-focus-phone.png` });
       await page.click('#btn-zoom');
+      check('phone screen: the opened zoom controls do not overlap the focus chips', await page.evaluate(() => {
+        const f = document.getElementById('focus');
+        const z = document.querySelector('.zoom-controls').getBoundingClientRect();
+        return f.getBoundingClientRect().width === 0 || f.getBoundingClientRect().right <= z.left;
+      }));
       const zoomFits = await page.evaluate(() => {
         const s = document.getElementById('stage').getBoundingClientRect();
         return ['btn-zoom', 'zoom-out', 'zoom-slider', 'zoom-in'].every((id) => {
@@ -799,6 +886,9 @@ async function record(page, ms) {
       check('phone screen: the zoom controls fit on the picture', zoomFits);
       await page.screenshot({ path: `${outDir}/viewer-zoom-phone.png` });
       await page.click('#btn-zoom');
+      check('phone screen: the focus chips are back once the zoom controls close', (await focusShown(page)).visible);
+      await page.click('#btn-focus-auto');
+      check('phone screen: back to autofocus', await waitForFocus(page, 'auto'));
       await page.click('#btn-record');
       await page.waitForSelector('#rec-status:not([hidden])');
       off = await buttonsOnScreen();

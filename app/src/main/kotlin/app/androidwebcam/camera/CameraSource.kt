@@ -8,6 +8,9 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.os.Handler
@@ -15,6 +18,7 @@ import android.os.HandlerThread
 import android.util.Range
 import android.view.Surface
 import app.androidwebcam.core.Logger
+import app.androidwebcam.core.server.Focus
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
@@ -35,6 +39,8 @@ class CameraSource(
         fun onCameraRunning()
         /** [recoverable]: the camera is retried automatically. */
         fun onCameraProblem(reason: String, recoverable: Boolean)
+        /** The focus changed (focusing, held, or back to autofocus). Called on the camera thread. */
+        fun onFocusChanged(focus: Focus) {}
     }
 
     private val manager = context.getSystemService(CameraManager::class.java)
@@ -49,6 +55,11 @@ class CameraSource(
     @Volatile private var closed = false
     @Volatile private var torchOn = false
     @Volatile private var zoomRatio = 1f
+    // Changed on the camera thread only.
+    @Volatile private var focus = Focus.AUTO
+    private var focusGeneration = 0
+    /** Frame number of the request that started the current focusing (-1: not yet known). */
+    private var focusStartFrame = -1L
 
     fun open(surface: Surface) {
         handler.post {
@@ -67,6 +78,31 @@ class CameraSource(
         handler.post { applyRequest() }
     }
 
+    /**
+     * [lock] true: focus once on the middle of the picture and hold that focus (continuous
+     * autofocus stops drifting); false: back to continuous autofocus. Returns the focus afterwards
+     * (null: a fixed-focus lens, nothing changed). Waits briefly for the camera thread.
+     */
+    fun setFocus(lock: Boolean): Focus? {
+        if (!camera.canFocusOnce || closed) return null
+        val done = CountDownLatch(1)
+        handler.post {
+            try {
+                if (closed) return@post
+                if (lock) startFocusing() else {
+                    focusGeneration++
+                    handler.removeCallbacksAndMessages(FOCUS_TOKEN)
+                    changeFocus(Focus.AUTO)
+                    applyRequest()
+                }
+            } finally {
+                done.countDown()
+            }
+        }
+        done.await(1, TimeUnit.SECONDS)
+        return focus
+    }
+
     fun close() {
         closed = true
         val done = CountDownLatch(1)
@@ -74,6 +110,7 @@ class CameraSource(
             availability?.let { manager.unregisterAvailabilityCallback(it) }
             availability = null
             handler.removeCallbacksAndMessages(RETRY_TOKEN)
+            handler.removeCallbacksAndMessages(FOCUS_TOKEN)
             try { session?.close() } catch (_: Exception) {}
             try { device?.close() } catch (_: Exception) {}
             session = null
@@ -149,6 +186,12 @@ class CameraSource(
                             return
                         }
                         session = s
+                        // A camera that was reopened starts over: a held focus is gone with it.
+                        if (focus != Focus.AUTO) {
+                            focusGeneration++
+                            handler.removeCallbacksAndMessages(FOCUS_TOKEN)
+                            changeFocus(Focus.AUTO)
+                        }
                         if (applyRequest()) listener.onCameraRunning()
                     }
 
@@ -166,26 +209,108 @@ class CameraSource(
         }
     }
 
+    private fun buildRequest(d: CameraDevice, surface: Surface): CaptureRequest.Builder {
+        val b = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+        b.addTarget(surface)
+        b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+        if (focus == Focus.AUTO) {
+            if (camera.continuousVideoAf) b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        } else {
+            // Focus once (on a trigger) and keep the lens there: AUTO mode only moves the lens when triggered.
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+            centerRegion()?.let { b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
+        }
+        fpsRange?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+        // Electronic stabilization adds latency and crops the picture; keep it off.
+        b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+        b.set(CaptureRequest.FLASH_MODE, if (torchOn) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF)
+        applyZoom(b)
+        return b
+    }
+
     private fun applyRequest(): Boolean {
         val d = device ?: return false
         val s = session ?: return false
         val surface = target ?: return false
         return try {
-            val b = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-            b.addTarget(surface)
-            b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-            if (camera.continuousVideoAf) b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-            fpsRange?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
-            // Electronic stabilization adds latency and crops the picture; keep it off.
-            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
-            b.set(CaptureRequest.FLASH_MODE, if (torchOn) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF)
-            applyZoom(b)
-            s.setRepeatingRequest(b.build(), null, handler)
+            val b = buildRequest(d, surface)
+            s.setRepeatingRequest(b.build(), if (focus == Focus.FOCUSING) focusWatcher else null, handler)
             true
         } catch (e: Exception) {
             logger.w("setRepeatingRequest failed", e)
             false
+        }
+    }
+
+    /**
+     * The middle of the picture (a quarter of its width and height). The middle stays the middle
+     * whatever the zoom, the crop to 16:9 and the phone's rotation, so no coordinate mapping is needed.
+     */
+    private fun centerRegion(): MeteringRectangle? {
+        if (camera.maxFocusRegions < 1 || camera.activeWidth <= 0 || camera.activeHeight <= 0) return null
+        val w = camera.activeWidth / 4
+        val h = camera.activeHeight / 4
+        return MeteringRectangle((camera.activeWidth - w) / 2, (camera.activeHeight - h) / 2, w, h, MeteringRectangle.METERING_WEIGHT_MAX)
+    }
+
+    private fun changeFocus(next: Focus) {
+        if (focus == next) return
+        focus = next
+        listener.onFocusChanged(next)
+    }
+
+    /** Focuses once on the middle; the focus is held when the camera reports it done (or after [FOCUS_TIMEOUT_MS]). */
+    private fun startFocusing() {
+        val d = device
+        val s = session
+        val surface = target
+        if (d == null || s == null || surface == null) return
+        val generation = ++focusGeneration
+        handler.removeCallbacksAndMessages(FOCUS_TOKEN)
+        focusStartFrame = -1L
+        changeFocus(Focus.FOCUSING)
+        try {
+            if (!applyRequest()) throw IllegalStateException("repeating request")
+            // Cancel any earlier focusing first, then start a new one.
+            val cancel = buildRequest(d, surface)
+            cancel.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+            s.capture(cancel.build(), null, handler)
+            val start = buildRequest(d, surface)
+            start.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+            s.capture(
+                start.build(),
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                        if (generation == focusGeneration) focusStartFrame = result.frameNumber
+                    }
+                },
+                handler,
+            )
+        } catch (e: Exception) {
+            logger.w("focusing failed", e)
+            changeFocus(Focus.AUTO)
+            applyRequest()
+            return
+        }
+        // Some cameras never report the end of focusing: hold whatever focus they reached.
+        handler.postDelayed({ if (generation == focusGeneration) holdFocus() }, FOCUS_TOKEN, FOCUS_TIMEOUT_MS)
+    }
+
+    private fun holdFocus() {
+        if (focus != Focus.FOCUSING) return
+        handler.removeCallbacksAndMessages(FOCUS_TOKEN)
+        changeFocus(Focus.LOCKED)
+        applyRequest() // the same request, without watching the focus any more
+    }
+
+    /** Watches the focus state while focusing; results from before the start of this focusing are ignored. */
+    private val focusWatcher = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            if (focus != Focus.FOCUSING || focusStartFrame < 0 || result.frameNumber <= focusStartFrame) return
+            when (result.get(CaptureResult.CONTROL_AF_STATE)) {
+                CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED, CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> holdFocus()
+            }
         }
     }
 
@@ -220,5 +345,7 @@ class CameraSource(
 
     private companion object {
         val RETRY_TOKEN = Any()
+        val FOCUS_TOKEN = Any()
+        const val FOCUS_TIMEOUT_MS = 3_000L
     }
 }
