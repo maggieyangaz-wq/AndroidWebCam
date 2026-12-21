@@ -28,7 +28,6 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.RejectedExecutionException
@@ -871,14 +870,13 @@ class WebCamServer(
         private val ORIGIN = Regex("^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(?=/|$)")
 
         /**
-         * SHA-256 of the web address of LinkDock, the owner's app that shows several LAN apps side by
-         * side and the only page allowed to embed the viewer. Only the hash is written here, so this
-         * public code does not name where the owner hosts it.
+         * LinkDock, the owner's app that shows several LAN apps side by side, is the only page allowed
+         * to embed the viewer. Only a deliberately slow hash of its web address is written here
+         * ([SlowOriginCheck]), so this public code does not name where the owner hosts it, and trying
+         * candidate addresses against the hash is no faster than asking each of them on the internet.
          */
-        private const val LINKDOCK_ORIGIN_SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
+        private val LINKDOCK = SlowOriginCheck(Base64.getDecoder().decode("HZ+1sndBeuzQn/jb/cY1gDpfl19O2LSrqtOZ5/Dl6Vo="))
 
-        fun isLinkDock(origin: String): Boolean =
-            MessageDigest.getInstance("SHA-256").digest(origin.toByteArray(Charsets.UTF_8))
-                .joinToString("") { String.format("%02x", it) } == LINKDOCK_ORIGIN_SHA256
+        fun isLinkDock(origin: String): Boolean = LINKDOCK(origin)
     }
 }

@@ -58,6 +58,11 @@ release.yml), but they are tested.
   Downloads in the tests (Gradle, Maven, SDK, npm, Playwright) go through
   `tools/retry-download.sh`, which retries only network refusals (429/5xx, resets, timeouts).
 - No personal information (user names, GitHub account) in code, package names or the APK.
+  The repo is public, and so are its PR texts, workflow run names and logs. Keep out of all of them
+  anything that names or hints at the owner's private addresses (the relay host, the Cloudflare
+  account's workers.dev subdomain, LinkDock's address) or the owner's other apps; examples and tests
+  use `example.*` names. PR descriptions name no person. The owner will not change the relay host or
+  LinkDock's address to fix a leak (Dec 2026): never propose it.
 - Rear camera only, picture never mirrored; LAN only (mobile data, VPN and loopback refused);
   no analytics or ads. Microphone only for live sound to H.264 viewers in the LAN (setting "Sound",
   used only while someone watches the live video); AI agents, single pictures and the cloud relay
@@ -66,7 +71,8 @@ release.yml), but they are tested.
   (`relay/worker.js`); the phone authenticates with its Keystore key and pictures are end-to-end
   encrypted per cloud agent, so the relay never sees them. Live video never leaves the LAN.
 - Only LinkDock (the owner's multi-app web page) may embed the viewer: `frame-ancestors` names it only
-  when the page request comes from it, and the code keeps only the SHA-256 of its address (the
-  address itself stays out of this public repo). The phone's LAN CA (iPhone/iPad trust it once for
+  when the page request comes from it, and the code keeps only a deliberately slow scrypt hash of
+  its address (`SlowOriginCheck`; never a fast hash such as SHA-256, which can be guessed; the address
+  itself stays out of this public repo). The phone's LAN CA (iPhone/iPad trust it once for
   LinkDock) keeps its critical name constraints: private IPv4 ranges only, no DNS names.
 - Target device: OnePlus Nord N10 5G, Android 11 (API 30); minSdk 30 (older Android versions were dropped in 1.5.1).

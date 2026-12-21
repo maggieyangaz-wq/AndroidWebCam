@@ -70,7 +70,7 @@ class CloudTest {
             dnsNames = listOf("*.account.example.net", "relay.example.org"),
         )
         val check = { host: String -> app.androidwebcam.core.cloud.RelayClient.Connector.certificateMatches(host, cert) }
-        assertTrue(check("awc-relay-1.account.example.net"))
+        assertTrue(check("relay-1.account.example.net"))
         assertTrue(check("RELAY.example.org"))
         assertFalse(check("a.b.account.example.net")) // a wildcard covers one label only
         assertFalse(check("account.example.net"))

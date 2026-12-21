@@ -259,7 +259,7 @@ class LinkDockEmbeddingTest {
             }
             assertTrue(c.request("GET", "/", host).header("content-security-policy")!!.endsWith("frame-ancestors 'none'"))
         }
-        // The real check compares a hash; unknown sites are never allowed.
+        // The real check compares a slow hash (SlowOriginCheckTest); unknown sites are never allowed.
         assertFalse(WebCamServer.isLinkDock("https://evil.example"))
         assertFalse(WebCamServer.isLinkDock(DOCK))
     }
