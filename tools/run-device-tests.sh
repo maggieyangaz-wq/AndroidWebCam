@@ -209,6 +209,15 @@ keytool -genkeypair -storetype PKCS12 -keystore "$WORK/test.p12" -alias androidw
 export ANDROID_KEYSTORE_FILE="$WORK/test.p12" ANDROID_KEY_ALIAS=androidwebcam
 git fetch -q --tags origin 2> /dev/null || true
 previous=$(git describe --tags --abbrev=0 --match 'v*' 2> /dev/null || true)
+if [ -z "$previous" ]; then
+  # Withdrawn releases (1.8.0 to 1.10.1) have no tag any more: take the commit that set VERSION to the
+  # newest older version in CHANGELOG.md.
+  current=$(tr -d '[:space:]' < VERSION)
+  older=$(sed -n 's/^## \[\([0-9]*\.[0-9]*\.[0-9]*\)\].*/\1/p' CHANGELOG.md | grep -vxF "$current" | sort -V | tail -n 1 || true)
+  for c in $(git log --format=%H -- VERSION); do
+    if [ -n "$older" ] && [ "$(git show "$c:VERSION" | tr -d '[:space:]')" = "$older" ]; then previous=$c; break; fi
+  done
+fi
 if [ -n "$previous" ]; then
   echo "  previous release: $previous"
   git worktree add -q --detach "$WORK/prev" "$previous"

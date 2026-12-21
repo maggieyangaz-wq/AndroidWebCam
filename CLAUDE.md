@@ -52,7 +52,9 @@ release.yml), but they are tested.
   `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD` (alias `androidwebcam`); the pinned
   certificate SHA-256 is in README.md and both workflows.
 - Versions only increase and a published version is never reused; versionCode =
-  MAJOR × 1000000 + MINOR × 1000 + PATCH (enforced by `tools/release-version.sh`).
+  MAJOR × 1000000 + MINOR × 1000 + PATCH (enforced by `tools/release-version.sh`). Releases 1.8.0 to
+  1.10.1 were withdrawn and their tags deleted (Dec 2026, privacy); CHANGELOG.md still lists them, so the
+  version check and the upgrade test (previous release) also go by CHANGELOG.md.
 - Tests run in GitHub Actions on every push to main and every pull request (test-release.yml); no
   Actions caches or artifacts (APKs go only to Releases).
   Downloads in the tests (Gradle, Maven, SDK, npm, Playwright) go through

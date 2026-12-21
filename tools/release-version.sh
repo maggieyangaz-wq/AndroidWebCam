@@ -38,9 +38,13 @@ if git rev-parse -q --verify "refs/tags/$tag" > /dev/null; then
   fail "$tag is already released, but the APK changed since. Raise VERSION (PATCH: fixes, MINOR: new features, MAJOR: incompatible changes) and add its CHANGELOG.md section."
 fi
 
-newest=$(git tag --list 'v*' | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
-if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$version" | sort -V | tail -n 1)" != "$version" ]; then
-  fail "VERSION $version is lower than the newest release v$newest: versions only increase."
+# Released versions: the tags, and every version in CHANGELOG.md (withdrawn releases, such as 1.8.0 to
+# 1.10.1, have no tag any more, but their numbers are never used again).
+newest=$({ git tag --list 'v*' | sed 's/^v//'
+  sed -n 's/^## \[\([0-9]*\.[0-9]*\.[0-9]*\)\].*/\1/p' CHANGELOG.md | grep -vxF "$version"; } |
+  grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
+if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$version" | sort -uV | tail -n 1)" != "$version" ]; then
+  fail "VERSION $version is not above v$newest (released or listed in CHANGELOG.md): versions only increase."
 fi
 
 if ! awk -v heading="## [$version]" 'index($0, heading) == 1 { found = 1 } END { exit !found }' CHANGELOG.md; then
