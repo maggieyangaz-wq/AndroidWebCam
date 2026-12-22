@@ -31,6 +31,12 @@
     <string name="section_controls">Camera controls</string>
     <string name="label_torch">Flashlight</string>
     <string name="label_zoom">Zoom %1$.1f×</string>
+    <string name="label_focus">Focus: %1$s</string>
+    <string name="focus_auto">autofocus</string>
+    <string name="focus_focusing">focusing…</string>
+    <string name="focus_locked">held</string>
+    <string name="focus_button">Refocus</string>
+    <string name="focus_resume">Back to autofocus</string>
 
     <string name="section_settings">Settings</string>
     <string name="settings_locked_hint">Stop streaming to change these settings.</string>

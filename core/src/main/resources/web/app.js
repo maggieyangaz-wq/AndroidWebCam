@@ -41,6 +41,15 @@
       zoomIn: 'Zoom in',
       zoomSlider: 'Zoom',
       zoomFailed: 'The phone\'s zoom could not be changed. Try again.',
+      focusButton: 'Focus',
+      focusFocusing: 'Focusing…',
+      focusLocked: 'Focus held',
+      focusAutoTitle: 'The camera focuses by itself. Tap to focus on the middle of the picture and hold that focus.',
+      focusLockedTitle: 'Focus held (the camera no longer refocuses by itself). Tap to focus on the middle again.',
+      focusFocusingTitle: 'The camera is focusing on the middle of the picture.',
+      focusAuto: 'Auto',
+      focusAutoButtonTitle: 'Back to autofocus (the camera refocuses by itself)',
+      focusFailed: 'The phone\'s focus could not be changed. Try again.',
       fullscreen: 'Fullscreen',
       logout: 'Disconnect',
       invalid: 'Wrong code. {n} attempt(s) left before a temporary lock.',
@@ -123,6 +132,15 @@
       zoomIn: '放大',
       zoomSlider: '缩放',
       zoomFailed: '没能调整手机的缩放，请再试一次。',
+      focusButton: '对焦',
+      focusFocusing: '对焦中…',
+      focusLocked: '已锁定对焦',
+      focusAutoTitle: '摄像头正在自动对焦。点一下对准画面中间重新对焦，并锁定在那里。',
+      focusLockedTitle: '对焦已锁定（摄像头不会再自己调焦）。点一下对准画面中间重新对焦。',
+      focusFocusingTitle: '摄像头正在对准画面中间对焦。',
+      focusAuto: '自动',
+      focusAutoButtonTitle: '恢复自动对焦（摄像头会自己调焦）',
+      focusFailed: '没能调整手机的对焦，请再试一次。',
       fullscreen: '全屏',
       logout: '断开连接',
       invalid: '访问码错误，再错 {n} 次将被暂时锁定。',
@@ -207,6 +225,9 @@
   let zoomWanted = null; // the ratio to send once the request on its way is answered
   let zoomDragging = false; // this viewer is moving the slider
   let zoomChangedAt = 0; // when this viewer last changed it (older status answers are outdated)
+  let focusMode = null; // the camera's focus: 'auto' / 'focusing' / 'locked', null = it cannot focus (no buttons)
+  let focusBusy = false; // a focus request is on its way
+  let focusChangedAt = 0; // when this viewer last changed it (older status answers are outdated)
   const ZOOM_STOPS = [1, 1.5, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 50, 100]; // the − and + buttons go from stop to stop
 
   // Liveness. The phone answers every ping (H.264) or status request (MJPEG); without an answer for
@@ -404,6 +425,9 @@
     slider.addEventListener('pointerup', () => { zoomDragging = false; });
     slider.addEventListener('pointercancel', () => { zoomDragging = false; });
     $('zoom').addEventListener('dblclick', (e) => e.stopPropagation()); // a double tap on the zoom is not "fullscreen"
+    $('btn-focus').addEventListener('click', () => setFocus(true));
+    $('btn-focus-auto').addEventListener('click', () => setFocus(false));
+    $('focus').addEventListener('dblclick', (e) => e.stopPropagation()); // nor on the focus
     // Browsers start sound only after the viewer touched the page: any touch turns it on (unless muted).
     document.addEventListener('pointerdown', () => { if (audioConfig && !audioMuted) startAudioOutput(); }, true);
     document.addEventListener('keydown', () => { if (audioConfig && !audioMuted) startAudioOutput(); }, true);
@@ -476,6 +500,7 @@
     hideBattery();
     showTorch(null);
     showZoom(null);
+    showFocus(null);
     lastConfig = null;
     audioConfig = null;
     closeAudioDecoder();
@@ -567,6 +592,7 @@
       // An answer to a request sent before this viewer switched the flashlight shows the old state.
       if (!torchBusy && asked >= torchSwitchedAt) showTorch(info && info.torch ? info.torch.on : null);
       if (asked >= zoomChangedAt) phoneZoom(info ? info.zoom : null);
+      if (!focusBusy && asked >= focusChangedAt) showFocus(info && info.focus ? info.focus.mode : null);
     } catch (e) {
       // no answer: lastHeard ages until the signal counts as lost
     } finally {
@@ -662,6 +688,7 @@
       hideBattery(); // sent again by the next connection
       showTorch(null); // likewise
       showZoom(null);
+      showFocus(null);
       if (stopped || mode !== 'h264') return;
       clearPicture();
       // The phone ended this session while it was watched (new access code).
@@ -709,6 +736,7 @@
     if (message.type === 'battery') { showBattery(message); return; }
     if (message.type === 'torch') { showTorch(message.on); return; }
     if (message.type === 'zoom') { phoneZoom(message.ratio === null ? null : message); return; }
+    if (message.type === 'focus') { showFocus(message.mode); return; }
     if (message.type !== 'config') return;
     lastConfig = message;
     if (recording && recording.kind === 'h264') recordConfig(message);
@@ -1138,6 +1166,63 @@
     } finally {
       torchBusy = false;
       updateTorchUi();
+    }
+  }
+
+  // ------------------------------------------------------------- the camera's focus
+  //
+  // Continuous autofocus sometimes drifts and the picture stays blurry. "Focus" makes the camera focus
+  // once on the middle of the picture and hold that focus; "Auto" goes back to continuous autofocus.
+  // The same buttons as in the app on the phone; changes made elsewhere arrive like the flashlight's.
+
+  const FOCUS_MODES = ['auto', 'focusing', 'locked'];
+
+  function showFocus(mode) {
+    focusMode = !stopped && FOCUS_MODES.includes(mode) ? mode : null;
+    updateFocusUi();
+  }
+
+  function updateFocusUi() {
+    $('focus').hidden = focusMode === null;
+    if (focusMode === null) return;
+    const button = $('btn-focus');
+    button.textContent = t(focusMode === 'focusing' ? 'focusFocusing' : focusMode === 'locked' ? 'focusLocked' : 'focusButton');
+    button.title = t(focusMode === 'focusing' ? 'focusFocusingTitle' : focusMode === 'locked' ? 'focusLockedTitle' : 'focusAutoTitle');
+    button.setAttribute('aria-label', button.title);
+    button.setAttribute('aria-pressed', focusMode === 'auto' ? 'false' : 'true');
+    button.classList.toggle('locked', focusMode === 'locked');
+    button.disabled = focusBusy || focusMode === 'focusing';
+    const auto = $('btn-focus-auto');
+    auto.hidden = focusMode === 'auto';
+    auto.textContent = t('focusAuto');
+    auto.title = t('focusAutoButtonTitle');
+    auto.setAttribute('aria-label', auto.title);
+    auto.disabled = focusBusy;
+  }
+
+  async function setFocus(lock) {
+    if (focusMode === null || focusBusy) return;
+    const generation = viewerGeneration;
+    focusBusy = true;
+    updateFocusUi();
+    try {
+      const r = await post('/api/focus', { lock });
+      if (generation !== viewerGeneration || stopped) return;
+      let info = null;
+      try { info = await r.json(); } catch (e) { /* not JSON */ }
+      if (r.ok && info && FOCUS_MODES.includes(info.mode)) {
+        focusChangedAt = Date.now();
+        showFocus(info.mode);
+      } else if (r.status === 409) {
+        showFocus(null); // the camera cannot focus (any more)
+      } else {
+        toast(t('focusFailed')); // e.g. the session just ended: the liveness checks take it from here
+      }
+    } catch (e) {
+      if (generation === viewerGeneration && !stopped) toast(t('focusFailed'));
+    } finally {
+      focusBusy = false;
+      updateFocusUi();
     }
   }
 

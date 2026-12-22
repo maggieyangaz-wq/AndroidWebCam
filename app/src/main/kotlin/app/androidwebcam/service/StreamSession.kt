@@ -20,6 +20,7 @@ import app.androidwebcam.core.auth.AccessControl
 import app.androidwebcam.core.auth.AiKeys
 import app.androidwebcam.core.auth.SecurityEvent
 import app.androidwebcam.core.cloud.RelayClient
+import app.androidwebcam.core.server.Focus
 import app.androidwebcam.core.server.Torch
 import app.androidwebcam.core.server.WebCamServer
 import app.androidwebcam.core.server.Zoom
@@ -139,6 +140,7 @@ class StreamSession(
                 battery = { battery.current },
                 torch = viewerTorch,
                 zoom = viewerZoom,
+                focus = viewerFocus,
             )
             // A previous session may still be releasing the port for a moment.
             var bound = false
@@ -199,6 +201,8 @@ class StreamSession(
                     zoomMin = camera.zoomMin,
                     zoomMax = camera.zoomMax,
                     zoom = 1f,
+                    focusAvailable = camera.canFocusOnce,
+                    focus = Focus.AUTO,
                     aiKeys = keys.list().toInfo(),
                     phonePin = identity.publicKeyPin,
                 )
@@ -240,6 +244,10 @@ class StreamSession(
         }
 
         override fun onEncoderProblem(reason: String) = fail(ErrorKind.ENCODER, reason)
+
+        override fun onFocusChanged(focus: Focus) {
+            StreamController.update { it.copy(focus = focus) }
+        }
     }
 
     // StreamHub.Listener — called from server threads.
@@ -411,6 +419,31 @@ class StreamSession(
         override fun set(ratio: Float): Zoom? {
             if (state() == null || !ratio.isFinite()) return null
             setZoom(ratio)
+            return state()
+        }
+    }
+
+    /** Returns the focus afterwards (null: this camera cannot focus, or streaming is not running). */
+    fun setFocus(lock: Boolean): Focus? {
+        if (stopped) return null
+        // The camera reports every change through onFocusChanged (before this returns), which updates the state.
+        return pipeline?.setFocus(lock)
+    }
+
+    /**
+     * The focus for the viewer page: the same buttons as in the app (both show the same state).
+     * Called from server threads, only for logged-in viewers in the network.
+     */
+    private val viewerFocus = object : Focus.Control {
+        override fun state(): Focus? {
+            if (stopped) return null
+            val s = StreamController.state.value
+            return if (s.phase == Phase.RUNNING && s.focusAvailable) s.focus else null
+        }
+
+        override fun set(lock: Boolean): Focus? {
+            if (state() == null) return null
+            setFocus(lock)
             return state()
         }
     }

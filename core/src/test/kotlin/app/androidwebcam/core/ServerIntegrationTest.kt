@@ -3,6 +3,7 @@ package app.androidwebcam.core
 import app.androidwebcam.core.auth.AccessControl
 import app.androidwebcam.core.http.WebSocket
 import app.androidwebcam.core.server.Battery
+import app.androidwebcam.core.server.Focus
 import app.androidwebcam.core.server.Torch
 import app.androidwebcam.core.server.WebCamServer
 import app.androidwebcam.core.server.Zoom
@@ -39,6 +40,9 @@ class ServerIntegrationTest {
     /** The camera's zoom as the app reports it (null: it cannot zoom); requested ratios are recorded. */
     @Volatile private var zoom: Zoom? = null
     private val zoomRequests = java.util.concurrent.CopyOnWriteArrayList<Float>()
+    /** The camera's focus as the app reports it (null: no autofocus); requests are recorded. */
+    @Volatile private var focus: Focus? = null
+    private val focusRequests = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
     private lateinit var server: WebCamServer
     private lateinit var host: String
 
@@ -74,6 +78,15 @@ class ServerIntegrationTest {
                     val z = zoom ?: return null
                     zoomRequests.add(ratio)
                     return z.copy(ratio = ratio.coerceIn(z.min, z.max)).also { zoom = it }
+                }
+            },
+            focus = object : Focus.Control {
+                override fun state(): Focus? = focus
+
+                override fun set(lock: Boolean): Focus? {
+                    if (focus == null) return null
+                    focusRequests.add(lock)
+                    return (if (lock) Focus.FOCUSING else Focus.AUTO).also { focus = it }
                 }
             },
         )
@@ -580,6 +593,70 @@ class ServerIntegrationTest {
             assertEquals("{\"type\":\"pong\"}", String(readServerFrame(c).second))
             zoom = null // the camera cannot zoom any more: the control goes away
             assertEquals("{\"type\":\"zoom\",\"ratio\":null}", String(readServerFrame(c).second))
+        }
+    }
+
+    @Test
+    fun viewersFocusTheCamera() {
+        val cookie = connect().use { login(it) }
+        val viewer = mapOf("Cookie" to cookie, "Origin" to "https://$host", "Content-Type" to "application/json")
+        connect().use { c ->
+            // A camera without autofocus: no focus buttons, nothing to change.
+            assertTrue(c.request("GET", "/api/status", host, mapOf("Cookie" to cookie)).text.contains("\"focus\":null"))
+            assertEquals(409, c.request("POST", "/api/focus", host, viewer, "{\"lock\":true}").status)
+            focus = Focus.AUTO
+            assertTrue(c.request("GET", "/api/status", host, mapOf("Cookie" to cookie)).text.contains("\"focus\":{\"mode\":\"auto\"}"))
+
+            val focusing = c.request("POST", "/api/focus", host, viewer, "{\"lock\":true}")
+            assertEquals(200, focusing.status)
+            assertEquals("{\"mode\":\"focusing\"}", focusing.text)
+            focus = Focus.LOCKED // the camera finished focusing
+            assertTrue(c.request("GET", "/api/status", host, mapOf("Cookie" to cookie)).text.contains("\"focus\":{\"mode\":\"locked\"}"))
+            assertEquals("{\"mode\":\"auto\"}", c.request("POST", "/api/focus", host, viewer, "{ \"lock\" : false }").text)
+            assertEquals(Focus.AUTO, focus)
+            assertEquals(listOf(true, false), focusRequests.toList())
+
+            // Only logged-in viewers, from the viewer page itself, with a clear request.
+            assertEquals(401, c.request("POST", "/api/focus", host, viewer - "Cookie", "{\"lock\":true}").status)
+            assertEquals(403, c.request("POST", "/api/focus", host, viewer - "Origin", "{\"lock\":true}").status)
+            assertEquals(403, c.request("POST", "/api/focus", host, viewer + ("Origin" to "https://evil.example"), "{\"lock\":true}").status)
+            assertEquals(403, c.request("POST", "/api/focus", host, viewer + ("Sec-Fetch-Site" to "cross-site"), "{\"lock\":true}").status)
+            assertEquals(415, c.request("POST", "/api/focus", host, viewer + ("Content-Type" to "text/plain"), "{\"lock\":true}").status)
+            for (bad in listOf("{}", "{\"lock\":\"true\"}", "{\"lock\":1}", "{\"lock\":truex}", "{\"focus\":true}")) {
+                assertEquals(bad, 400, c.request("POST", "/api/focus", host, viewer, bad).status)
+            }
+            assertEquals(405, c.request("GET", "/api/focus", host, mapOf("Cookie" to cookie)).status)
+            // An AI access key takes single pictures only: it cannot change the focus.
+            val key = aiKeys.create(java.net.InetAddress.getByName("127.0.0.1"))
+            val ai = mapOf("Authorization" to "Bearer $key", "Origin" to "https://$host", "Content-Type" to "application/json")
+            assertEquals(401, c.request("POST", "/api/focus", host, ai, "{\"lock\":true}").status)
+            assertEquals(listOf(true, false), focusRequests.toList())
+
+            // Inside LinkDock (no cookies): the page's own token in the header.
+            val embedded = c.request("POST", "/api/login", host, viewer - "Cookie" + ("X-AWC-Embedded" to "1"), "{\"code\":\"${access.displayCode}\"}")
+            val token = Regex("\"session\":\"([A-Za-z0-9_-]+)\"").find(embedded.text)!!.groupValues[1]
+            assertEquals("{\"mode\":\"focusing\"}", c.request("POST", "/api/focus", host, viewer - "Cookie" + ("X-AWC-Session" to token), "{\"lock\":true}").text)
+            assertEquals(Focus.FOCUSING, focus)
+        }
+        // Live (H.264) viewers see every change, also one made on the phone: at once, then when it changes.
+        connect().use { c ->
+            c.send(
+                "GET /ws HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                    "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+                    "Origin: https://$host\r\nCookie: $cookie\r\n\r\n",
+            )
+            assertEquals(101, c.readResponse(readBody = false).status)
+            assertEquals("{\"type\":\"focus\",\"mode\":\"focusing\"}", String(readServerFrame(c).second))
+            focus = Focus.LOCKED // done focusing
+            assertEquals("{\"type\":\"focus\",\"mode\":\"locked\"}", String(readServerFrame(c).second))
+            focus = Focus.AUTO // back to autofocus on the phone
+            assertEquals("{\"type\":\"focus\",\"mode\":\"auto\"}", String(readServerFrame(c).second))
+            focus = null // the camera cannot focus any more: the buttons go away
+            assertEquals("{\"type\":\"focus\",\"mode\":null}", String(readServerFrame(c).second))
+            Thread.sleep(1_500)
+            WebSocket.writeMaskedFrame(c.output, WebSocket.OP_TEXT, "{\"type\":\"ping\"}".toByteArray(), java.security.SecureRandom())
+            c.output.flush()
+            assertEquals("{\"type\":\"pong\"}", String(readServerFrame(c).second))
         }
     }
 
