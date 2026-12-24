@@ -8,6 +8,7 @@
 // must log in with the token it keeps itself.
 'use strict';
 const { chromium } = require('playwright');
+const { execFileSync, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
@@ -24,20 +25,34 @@ function check(name, ok, detail) {
 /**
  * A page of [site] that embeds the viewer and records the messages it receives. [saves]: like
  * LinkDock 1.2.4 and newer, it answers that it saves files, and keeps what the viewer hands it
- * (window.saves: name, type, size and first bytes of each file).
+ * (window.saves: name, type, size and first bytes of each file). [records]: like LinkDock 1.3.0 and
+ * newer, it also takes recordings piece by piece (window.recordings: id → { pieces, head, parts }).
  */
-function dockPage(src, saves) {
+function dockPage(src, saves, records) {
   return `<!doctype html><meta charset="utf-8"><title>dock</title>
 <style>body{margin:0;background:#111}iframe{border:0;width:960px;height:600px}</style>
 <iframe id="app" src="${src}" allow="fullscreen; autoplay" referrerpolicy="origin"></iframe>
 <script>
   window.messages = [];
   window.saves = [];
+  window.recordings = {};
   const SAVES = ${saves ? 'true' : 'false'};
+  const RECORDS = ${records ? 'true' : 'false'};
+  /** The file so far, in base64: the head that came with piece [count] and all parts up to it. */
+  window.recordingFile = async (id, count) => {
+    const { pieces } = window.recordings[id];
+    const upTo = pieces.slice(0, count || pieces.length);
+    const file = new Blob([upTo[upTo.length - 1].head || '', ...upTo.map((p) => p.blob)]);
+    return new Promise((done) => { const r = new FileReader(); r.onload = () => done(r.result.split(',')[1]); r.readAsDataURL(file); });
+  };
   addEventListener('message', async (e) => {
     const data = e.data;
-    window.messages.push({ origin: e.origin, data: data && data.type === 'linkdock-save' ? { type: data.type } : data });
-    if (SAVES && data && data.type === 'linkdock-app') e.source.postMessage({ type: 'linkdock-host', saves: true }, e.origin);
+    window.messages.push({ origin: e.origin, data: data && data.type !== 'linkdock-app' ? { type: data.type } : data });
+    if (SAVES && data && data.type === 'linkdock-app') e.source.postMessage({ type: 'linkdock-host', saves: true, ...(RECORDS ? { records: 1 } : {}) }, e.origin);
+    if (data && data.type === 'linkdock-recording') {
+      const r = (window.recordings[data.id] = window.recordings[data.id] || { origin: e.origin, app: data.app, name: data.name, mime: data.mime, pieces: [] });
+      r.pieces.push({ seq: data.seq, last: data.last, seconds: data.seconds, head: data.head, blob: data.blob, at: Date.now() });
+    }
     if (data && data.type === 'linkdock-save' && data.blob instanceof Blob) {
       const head = Array.from(new Uint8Array(await data.blob.slice(0, 12).arrayBuffer()));
       window.saves.push({ origin: e.origin, app: data.app, name: data.name, type: data.blob.type, size: data.blob.size, head });
@@ -54,7 +69,7 @@ async function newContext(browser, options = {}) {
   for (const site of ['https://dock.test', 'https://evil.test']) {
     await context.route(site + '/**', (route) => route.fulfill({
       contentType: 'text/html',
-      body: dockPage(base + '/', new URL(route.request().url()).pathname === '/saves'),
+      body: dockPage(base + '/', /^\/(saves|records)$/.test(new URL(route.request().url()).pathname), new URL(route.request().url()).pathname === '/records'),
     }));
   }
   context.on('page', (page) => {
@@ -102,6 +117,31 @@ async function loginInDock(page) {
   await frame.click('#btn-connect');
   await frame.waitForSelector('#viewer:not([hidden])', { timeout: 10000 });
   return (await waitForPicture(frame)) === 'h264' ? frame : null;
+}
+
+/** What the dock page got of its recordings: id → name, type and pieces (sizes instead of data). */
+async function recordings(page) {
+  return page.evaluate(() => Object.entries(window.recordings).map(([id, r]) => ({
+    id, ...r, pieces: r.pieces.map((p) => ({ seq: p.seq, last: p.last, seconds: p.seconds, at: p.at, bytes: p.blob.size, head: p.head ? p.head.size : 0 })),
+  })));
+}
+
+/** Writes the recording [id] as the dock page has it after [count] pieces and decodes all of it. */
+async function inspectRecording(page, id, count, file) {
+  fs.writeFileSync(file, Buffer.from(await page.evaluate(([i, n]) => window.recordingFile(i, n), [id, count]), 'base64'));
+  const frames = (stream) => {
+    const r = spawnSync('ffprobe', ['-v', 'error', '-select_streams', stream, '-show_entries', 'frame=pts_time', '-of', 'csv=p=0', file],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    return { times: r.stdout.split('\n').map((line) => parseFloat(line)).filter((n) => !Number.isNaN(n)), errors: r.stderr.trim() || (r.status ? 'exit ' + r.status : '') };
+  };
+  const video = frames('v:0');
+  const sound = frames('a:0');
+  const gap = Math.max(0, ...video.times.slice(1).map((time, i) => time - video.times[i]));
+  return {
+    bytes: fs.statSync(file).size, frames: video.times.length, seconds: video.times.at(-1) || 0, gap,
+    soundSeconds: sound.times.at(-1) || 0, errors: video.errors || sound.errors,
+    format: execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'format=format_name', '-of', 'csv=p=0', file], { encoding: 'utf8' }).trim(),
+  };
 }
 
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
@@ -249,6 +289,120 @@ const isFtyp = (head) => String.fromCharCode(...head.slice(4, 8)) === 'ftyp';
       check('the viewer says LinkDock saves the recording', toastText.includes('LinkDock'), toastText);
       check('nothing was downloaded inside the dock that saves files', downloads.length === 0, downloads.join(' '));
       check('no CSP violations or script errors (dock that saves files)', problems.length === 0, problems.join(' | '));
+      await context.close();
+    }
+
+    // 5. A dock page that keeps recordings (LinkDock 1.3.0 and newer): the recording goes to it piece
+    //    by piece while it is made, so nothing is lost when the viewer ends without warning. After
+    //    every piece the dock has a complete, playable file.
+    {
+      const { context, problems } = await newContext(browser);
+      const page = await context.newPage();
+      const downloads = [];
+      page.on('download', (d) => downloads.push(d.suggestedFilename()));
+      await page.goto('https://dock.test/records');
+      const frame = await loginInDock(page);
+      check('in a dock that keeps recordings: H.264 picture', !!frame);
+      await frame.click('#btn-record');
+      await page.waitForFunction(() => Object.values(window.recordings)[0]?.pieces.length >= 2, null, { timeout: 30000 }).catch(() => {});
+      // The page goes to the background (device locked, other app): what there is goes to the dock at once.
+      const before = (await recordings(page))[0].pieces.length;
+      await page.waitForTimeout(1500);
+      await frame.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+        document.dispatchEvent(new Event('visibilitychange'));
+        delete document.visibilityState;
+      });
+      await page.waitForTimeout(300);
+      const hidden = (await recordings(page))[0].pieces;
+      check('page in the background: the dock gets what was recorded so far at once', hidden.length === before + 1 && hidden.at(-1).last === '', JSON.stringify(hidden));
+      await page.waitForTimeout(1500);
+      await frame.click('#btn-record');
+      await page.waitForFunction(() => Object.values(window.recordings)[0].pieces.at(-1).last === 'end', null, { timeout: 10000 }).catch(() => {});
+      const [first] = await recordings(page);
+      check('the dock gets the recording in pieces while it is made', first && first.origin === base && first.app === 'androidwebcam' &&
+        /^androidwebcam-.+\.mp4$/.test(first.name) && first.mime === 'video/mp4' && first.pieces.length >= 4 &&
+        first.pieces.every((p, i) => p.seq === i && p.head > 0 && p.last === (i === first.pieces.length - 1 ? 'end' : '')), JSON.stringify(first && first.pieces));
+      check('about every 3 seconds', first.pieces[1].at - first.pieces[0].at >= 2900 && first.pieces[1].at - first.pieces[0].at < 6000,
+        `${first.pieces[1].at - first.pieces[0].at} ms`);
+      for (let count = 1; count <= first.pieces.length; count++) {
+        const video = await inspectRecording(page, first.id, count, path.join(outDir, `kept-${count}.mp4`));
+        const lasts = count === first.pieces.length;
+        check(`the dock's file after piece ${count}${lasts ? ' (complete)' : ''} plays without gaps or errors`, !video.errors && /mp4/.test(video.format) &&
+          video.frames > 30 * count && video.gap < 0.1 && Math.abs(video.soundSeconds - video.seconds) < 0.4, JSON.stringify(video));
+      }
+      const toastText = await frame.textContent('.toast').catch(() => '');
+      check('the viewer says LinkDock saves the recording (kept in pieces)', toastText.includes('录像已交给 LinkDock 保存') || /LinkDock/.test(toastText), toastText);
+      check('no second copy and no download', downloads.length === 0 && (await page.evaluate(() => window.saves.length)) === 0, downloads.join(' '));
+
+      // Closed while recording: the dock keeps everything up to a few seconds before.
+      await frame.click('#btn-record');
+      await page.waitForFunction(() => Object.values(window.recordings)[1]?.pieces.length >= 1, null, { timeout: 15000 }).catch(() => {});
+      await page.evaluate(() => document.getElementById('app').remove());
+      const second = (await recordings(page))[1];
+      const cut = second && await inspectRecording(page, second.id, 0, path.join(outDir, 'kept-closed.mp4'));
+      check('viewer closed while recording: the dock has a playable file', cut && !cut.errors && cut.frames > 60, JSON.stringify(cut));
+      check('no CSP violations or script errors (dock that keeps recordings)', problems.length === 0, problems.join(' | '));
+      await context.close();
+    }
+
+    // 6. The same in compatibility mode (MJPEG, recorded by the browser): pieces of one file.
+    {
+      const { context, problems } = await newContext(browser);
+      await context.addInitScript(() => { delete window.VideoDecoder; });
+      const page = await context.newPage();
+      await page.goto('https://dock.test/records');
+      const frame = await appFrame(page);
+      await frame.waitForSelector('#login:not([hidden])', { timeout: 10000 });
+      await frame.fill('#code', info.code);
+      await frame.click('#btn-connect');
+      await frame.waitForSelector('#viewer:not([hidden])', { timeout: 10000 });
+      check('in a dock that keeps recordings: MJPEG picture', (await waitForPicture(frame)) === 'mjpeg');
+      if (await frame.isVisible('#btn-record')) {
+        await frame.click('#btn-record');
+        await page.waitForFunction(() => Object.values(window.recordings)[0]?.pieces.length >= 1, null, { timeout: 15000 }).catch(() => {});
+        await page.waitForTimeout(1200);
+        await frame.click('#btn-record');
+        await page.waitForFunction(() => Object.values(window.recordings)[0]?.pieces.at(-1).last === 'end', null, { timeout: 10000 }).catch(() => {});
+        const [r] = await recordings(page);
+        const video = r && await inspectRecording(page, r.id, 0, path.join(outDir, 'kept-mjpeg'));
+        check('MJPEG: the dock gets the recording in pieces that make one playable file', r && r.pieces.length >= 2 && !video.errors && video.frames > 30,
+          JSON.stringify({ name: r && r.name, pieces: r && r.pieces, video }));
+      }
+      check('no CSP violations or script errors (MJPEG, dock that keeps recordings)', problems.length === 0, problems.join(' | '));
+      await context.close();
+    }
+
+    // 7. LinkDock's Android app opens the viewer directly and puts linkdockRecorder into the page.
+    {
+      const { context, problems } = await newContext(browser);
+      await context.addInitScript(() => {
+        window.recordings = {};
+        window.recordingFile = async (id) => {
+          const { pieces } = window.recordings[id];
+          const file = new Blob([pieces.at(-1).head, ...pieces.map((p) => p.blob)]);
+          return new Promise((done) => { const r = new FileReader(); r.onload = () => done(r.result.split(',')[1]); r.readAsDataURL(file); });
+        };
+        window.linkdockRecorder = { keep: (m) => { (window.recordings[m.id] = window.recordings[m.id] || { name: m.name, pieces: [] }).pieces.push({ ...m, at: Date.now() }); } };
+      });
+      const page = await context.newPage();
+      const downloads = [];
+      page.on('download', (d) => downloads.push(d.suggestedFilename()));
+      await page.goto(base + '/');
+      await page.waitForSelector('#login:not([hidden])', { timeout: 10000 });
+      await page.fill('#code', info.code);
+      await page.click('#btn-connect');
+      await page.waitForSelector('#viewer:not([hidden])', { timeout: 10000 });
+      check('in LinkDock\'s Android app: H.264 picture', (await waitForPicture(page)) === 'h264');
+      await page.click('#btn-record');
+      await page.waitForFunction(() => Object.values(window.recordings)[0]?.pieces.length >= 1, null, { timeout: 15000 }).catch(() => {});
+      await page.waitForTimeout(1000);
+      await page.click('#btn-record');
+      const [r] = await recordings(page);
+      const video = r && await inspectRecording(page, r.id, 0, path.join(outDir, 'kept-app.mp4'));
+      check('the app gets the recording in pieces while it is made', r && r.pieces.length >= 2 && r.pieces.at(-1).last === 'end' && !video.errors && video.frames > 90 &&
+        downloads.length === 0, JSON.stringify({ pieces: r && r.pieces, video, downloads }));
+      check('no CSP violations or script errors (Android app)', problems.length === 0, problems.join(' | '));
       await context.close();
     }
   } finally {
