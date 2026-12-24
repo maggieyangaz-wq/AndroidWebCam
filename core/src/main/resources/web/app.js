@@ -317,14 +317,29 @@
     } catch (e) { /* not reachable: LinkDock shows its own hint */ }
   }
 
-  // LinkDock answers each message above; from LinkDock 1.2.4 on it says that it saves files.
+  // LinkDock answers each message above; from LinkDock 1.2.4 on it says that it saves files, and
+  // from 1.3.0 on that it also takes recordings piece by piece while they are made.
   let dockSaves = false;
+  let dockRecords = false;
   if (EMBEDDED) {
     window.addEventListener('message', (event) => {
       const data = event.data;
       if (event.source !== window.parent || event.origin !== dockOrigin() || !data || data.type !== 'linkdock-host') return;
       dockSaves = data.saves === true;
+      dockRecords = data.records === 1;
     });
+  }
+
+  /**
+   * How a recording reaches LinkDock's storage while it is made, so that nothing is lost when this
+   * page ends (closed, out of memory, device locked): messages to LinkDock's page (web version), or
+   * the function LinkDock's Android app puts into this page. Null: not in LinkDock, or too old.
+   */
+  function recordingKeeper() {
+    const origin = dockOrigin();
+    if (EMBEDDED) return dockRecords && origin ? (message) => window.parent.postMessage(message, origin) : null;
+    const app = window.linkdockRecorder;
+    return app && typeof app.keep === 'function' ? (message) => app.keep(message) : null;
   }
 
   /** Hands [blob] to LinkDock to save on this device; false if LinkDock cannot (then the browser saves it). */
@@ -441,7 +456,7 @@
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('ai-panel').hidden = true; });
     $('stage').addEventListener('dblclick', toggleFullscreen);
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState !== 'visible') return;
+      if (document.visibilityState !== 'visible') { keepIfDue(true); return; } // it may never come back
       // Background tabs may be frozen: give the connection a moment before judging it.
       resetLiveness();
       if (!stopped) requestWakeLock();
@@ -1381,11 +1396,20 @@
   // same picture as the live view, little work for this device. Compatibility mode (MJPEG): the
   // browser records the picture (MediaRecorder). The video stays in this page's memory until it is
   // saved, only on this device: the phone itself never records, and AI access stays single pictures.
+  // Inside LinkDock (1.3.0 and newer) it does not even wait in memory: every few seconds the new part
+  // goes to LinkDock, which keeps it in this device's storage (see keepRecording).
   // A recording continues in a new file when the picture changes its size (the phone was turned) or
   // a file gets too large.
 
   const MP4_TIMESCALE = 90000; // ticks per second
-  const RECORD_FILE_BYTES = 1024 * 1024 * 1024;
+  // In this page's memory: a little under 1 GiB, the most that LinkDock's Android app took before 1.3.0.
+  const RECORD_FILE_BYTES = 1000 * 1000 * 1000;
+  // Kept by LinkDock: just under 4 GiB, as far as the 32-bit numbers in the file reach.
+  const RECORD_KEPT_BYTES = 3900 * 1000 * 1000;
+  // Kept by LinkDock in compatibility mode: LinkDock cannot divide these files when it saves them on
+  // iPhone/iPad, where a file that is too large cannot be saved, so they stay small.
+  const RECORD_KEPT_CANVAS_BYTES = 200 * 1000 * 1000;
+  const RECORD_KEEP_MS = 3000; // at least this long between two parts
   const RECORD_FILE_TICKS = 3 * 3600 * MP4_TIMESCALE;
   const RECORD_BLOB_BYTES = 8 * 1024 * 1024; // frames are gathered in blobs, which browsers may keep on disk
   const RECORD_TYPES = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
@@ -1395,13 +1419,13 @@
     if (stopped) return;
     if (mode === 'h264') {
       if (!lastConfig || !lastPicture) { toast(t('recordNoPicture')); return; }
-      recording = { kind: 'h264', startedAt: Date.now(), file: newMp4(lastConfig) };
+      recording = { kind: 'h264', startedAt: Date.now(), keep: recordingKeeper(), file: newMp4(lastConfig) };
       send({ type: 'keyframe' }); // a file starts with a keyframe: ask for one right away
     } else if (mode === 'mjpeg') {
       if (!$('mjpeg').naturalWidth) { toast(t('recordNoPicture')); return; }
       const file = startCanvasRecording();
       if (!file) { toast(t('recordUnsupported')); return; }
-      recording = { kind: 'canvas', startedAt: Date.now(), file };
+      recording = { kind: 'canvas', startedAt: Date.now(), keep: recordingKeeper(), file };
     } else {
       return;
     }
@@ -1416,25 +1440,95 @@
     recording = null;
     window.removeEventListener('beforeunload', warnBeforeLeaving);
     updateRecordUi();
-    saveRecordingFile(current.kind, current.file, message);
+    saveRecordingFile(current, current.file, message);
   }
 
   /** Saves the current file and continues the recording in the next one. */
   function nextRecordingFile(next, why) {
-    saveRecordingFile(recording.kind, recording.file, 'recordNextFile', why);
+    saveRecordingFile(recording, recording.file, 'recordNextFile', why);
     recording.file = next;
   }
 
-  /** Saves [file]; then shows the text [message] (a key; with "Dock" added if LinkDock saves it). */
-  function saveRecordingFile(kind, file, message, detail) {
-    const name = 'androidwebcam-' + new Date(file.startedAt).toISOString().replace(/[:.]/g, '-');
+  const recordingName = (file, extension) =>
+    'androidwebcam-' + new Date(file.startedAt).toISOString().replace(/[:.]/g, '-') + '.' + extension;
+
+  /** Saves [file] of [from] (a recording); then shows the text [message] (a key; with "Dock" added if LinkDock saves it). */
+  function saveRecordingFile(from, file, message, detail) {
     const done = (blob, extension) => {
       if (!blob) { toast(t('recordEmpty')); return; }
-      const toDock = saveBlob(blob, name + '.' + extension);
+      const toDock = saveBlob(blob, recordingName(file, extension));
       toast(t(toDock ? message + 'Dock' : message, detail));
     };
-    if (kind === 'h264') done(file.samples ? mp4Blob(file) : null, 'mp4');
-    else finishCanvasRecording(file, done);
+    const finish = () => {
+      const canvas = from.kind !== 'h264';
+      if (keepRecording(from, file, message === 'recordNextFile' ? 'next' : 'end') || file.kept) { toast(t(message + 'Dock', detail)); return; }
+      if (canvas) done(file.chunks.length ? new Blob(file.chunks, { type: file.type.split(';')[0] }) : null, canvasExtension(file));
+      else done(file.samples ? mp4Blob(file) : null, 'mp4');
+    };
+    if (from.kind === 'h264') finish();
+    else finishCanvasRecording(file, finish);
+  }
+
+  /**
+   * Hands everything recorded since the last call to LinkDock, which keeps it on this device. The
+   * file so far is always [head] followed by all parts, so it can be played even if this was the
+   * last message. [last]: '' while the file goes on, 'next' if the recording continues in another
+   * file, 'end' if it is over. False: LinkDock does not keep it (then the page still has it all).
+   */
+  function keepRecording(from, file, last) {
+    if (!from.keep) return false;
+    const started = performance.now();
+    const canvas = from.kind !== 'h264';
+    if (!(canvas ? file.chunks.length + file.kept : file.samples)) return false;
+    const type = canvas ? file.type.split(';')[0] : 'video/mp4';
+    let head = null;
+    if (!canvas) {
+      flushChunks(file);
+      flushParts(file);
+      head = new Blob(mp4Head(file), { type });
+    }
+    const parts = canvas ? file.chunks : file.blobs;
+    try {
+      from.keep({
+        type: 'linkdock-recording', app: 'androidwebcam', id: file.id, name: recordingName(file, canvas ? canvasExtension(file) : 'mp4'),
+        mime: type, startedAt: file.startedAt, seconds: Math.round((Date.now() - file.startedAt) / 1000),
+        seq: file.kept, head, blob: new Blob(parts, { type }), last,
+      });
+    } catch (e) {
+      if (!file.kept) from.keep = null; // never worked: this page keeps the recording itself
+      return false; // the parts stay here and go along next time
+    }
+    file.kept++;
+    parts.length = 0; // LinkDock has them now
+    file.keptAt = Date.now();
+    // The head grows with the file (a few MB after hours): spend at most about 1 % of the time on
+    // it, and write no more than about 0.5 MB of it per second.
+    file.keepEvery = Math.max(RECORD_KEEP_MS, (performance.now() - started) * 100, head ? head.size / 500 : 0);
+    return true;
+  }
+
+  /** Hands over what was recorded if it is time (or [now], e.g. because the page goes to the background). */
+  function keepIfDue(now) {
+    const file = recording && recording.keep ? recording.file : null;
+    if (file && (now || Date.now() - file.keptAt >= file.keepEvery)) keepRecording(recording, file, '');
+  }
+
+  function maxRecordingBytes(from) {
+    if (!from.keep) return RECORD_FILE_BYTES;
+    return from.kind === 'canvas' && EMBEDDED ? RECORD_KEPT_CANVAS_BYTES : RECORD_KEPT_BYTES;
+  }
+
+  /** What every recorded file has, whatever records it. */
+  function newRecordingFile() {
+    const now = Date.now();
+    return {
+      id: now.toString(36) + '-' + Math.random().toString(36).slice(2, 12),
+      startedAt: now,
+      kept: 0, // parts LinkDock has
+      keptAt: now,
+      keepEvery: RECORD_KEEP_MS,
+      bytes: 0,
+    };
   }
 
   /** The recording exists only in this page until it is saved: ask before leaving. */
@@ -1464,9 +1558,9 @@
 
   function newMp4(config) {
     return {
+      ...newRecordingFile(), // bytes: all samples, written or pending
       config,
       description: base64ToBytes(config.description),
-      startedAt: Date.now(),
       samples: 0, // pictures
       sizes: [],
       times: [], // start of each picture in MP4_TIMESCALE ticks
@@ -1479,8 +1573,7 @@
       written: 0, // bytes of media data written into parts and blobs
       parts: [],
       partBytes: 0,
-      blobs: [],
-      bytes: 0, // all samples, written or pending
+      blobs: [], // without those LinkDock has already
       origin: 0, // phone timestamp (µs) of tick 0
       lastTimestamp: 0, // phone timestamp (µs) of the latest picture
       lastArrival: 0, // when it arrived (performance.now(), ms)
@@ -1504,9 +1597,13 @@
   function recordFrame(buffer, key, timestamp) {
     let file = recording.file;
     if (file.waitingKey && !key) return;
-    if (key && file.samples && (file.bytes >= RECORD_FILE_BYTES || file.times[file.samples - 1] >= RECORD_FILE_TICKS)) {
-      nextRecordingFile(newMp4(file.config), t('recordLarge'));
-      file = recording.file;
+    if (key && file.samples) {
+      if (file.bytes >= maxRecordingBytes(recording) || file.times[file.samples - 1] >= RECORD_FILE_TICKS) {
+        nextRecordingFile(newMp4(file.config), t('recordLarge'));
+        file = recording.file;
+      } else {
+        keepIfDue(false);
+      }
     }
     file.waitingKey = false;
     let ticks = 0;
@@ -1640,12 +1737,17 @@
   function mp4Blob(file) {
     flushChunks(file);
     flushParts(file);
+    return new Blob(mp4Head(file).concat(file.blobs), { type: 'video/mp4' });
+  }
+
+  /** Everything before the samples written so far. */
+  function mp4Head(file) {
     const ftyp = box('ftyp', ascii('isom'), u32s([512]), ascii('isomiso2avc1mp41'));
     const dataStart = ftyp.length + movieBox(file, 0).length + 8;
     const mdatHeader = new Uint8Array(8);
     mdatHeader.set(u32s([8 + file.written]));
     mdatHeader.set(ascii('mdat'), 4);
-    return new Blob([ftyp, movieBox(file, dataStart), mdatHeader].concat(file.blobs), { type: 'video/mp4' });
+    return [ftyp, movieBox(file, dataStart), mdatHeader];
   }
 
   /** stts entries [count, duration] from the start times of the samples. */
@@ -1744,6 +1846,8 @@
     return RECORD_TYPES.find((type) => MediaRecorder.isTypeSupported(type)) || '';
   }
 
+  const canvasExtension = (file) => (file.type.startsWith('video/mp4') ? 'mp4' : 'webm');
+
   /** Draws the MJPEG picture into a canvas that the browser records. */
   function startCanvasRecording() {
     const type = canvasRecordingType();
@@ -1773,15 +1877,18 @@
       stream.getTracks().forEach((track) => track.stop());
       return null;
     }
-    const file = { startedAt: Date.now(), recorder, stream, type, chunks: [], bytes: 0, timer: setInterval(draw, 1000 / 30) };
+    const file = { ...newRecordingFile(), recorder, stream, type, chunks: [], timer: setInterval(draw, 1000 / 30) };
     recorder.ondataavailable = (event) => {
       if (!event.data || !event.data.size) return;
       file.chunks.push(event.data);
       file.bytes += event.data.size;
-      if (recording && recording.file === file && file.bytes >= RECORD_FILE_BYTES) {
+      if (!recording || recording.file !== file) return;
+      if (file.bytes >= maxRecordingBytes(recording)) {
         const next = startCanvasRecording();
         if (next) nextRecordingFile(next, t('recordLarge'));
         else stopRecording('recordSaved');
+      } else {
+        keepIfDue(false);
       }
     };
     return file;
@@ -1791,8 +1898,7 @@
     clearInterval(file.timer);
     const finish = () => {
       file.stream.getTracks().forEach((track) => track.stop());
-      const blob = file.chunks.length ? new Blob(file.chunks, { type: file.type.split(';')[0] }) : null;
-      done(blob, file.type.startsWith('video/mp4') ? 'mp4' : 'webm');
+      done();
     };
     if (file.recorder.state === 'inactive') { finish(); return; }
     file.recorder.addEventListener('stop', finish, { once: true }); // after the last data
