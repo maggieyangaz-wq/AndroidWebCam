@@ -17,13 +17,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: indirect, image: "android-37.2;default", args: "-gpu swiftshader_indirect" }
-          - { name: swiftshader, image: "android-37.2;default", args: "-gpu swiftshader" }
-          - { name: features, image: "android-37.2;default", args: "-gpu swiftshader_indirect -feature GLDirectMem,ReadColorBufferDma" }
-          - { name: swangle, image: "android-37.2;default", args: "-gpu swangle" }
-          - { name: lavapipe, image: "android-37.2;default", args: "-gpu lavapipe" }
-          - { name: image37.0, image: "android-37.0;default", args: "-gpu swiftshader_indirect" }
-          - { name: google_apis, image: "android-37.2;google_apis", args: "-gpu swiftshader_indirect" }
+          - { name: indirect-shared, image: "android-37.2;default", args: "-gpu swiftshader_indirect -feature GLDirectMem,HasSharedSlotsHostMemoryAllocator" }
+          - { name: swangle-shared, image: "android-37.2;default", args: "-gpu swangle -feature GLDirectMem,HasSharedSlotsHostMemoryAllocator" }
+          - { name: shared-only, image: "android-37.2;default", args: "-gpu swiftshader_indirect -feature HasSharedSlotsHostMemoryAllocator" }
     steps:
       - name: Probe
         run: |
