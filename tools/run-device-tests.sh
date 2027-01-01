@@ -51,9 +51,14 @@ else
   CORES=2
   MEMORY=3072
 fi
+FEATURES=()
 if [ "$API" -ge 35 ]; then # recent systems need more
   CORES=4
   MEMORY=4096
+  # Without these two, which software graphics leave off, the Android 17 images abort every process
+  # that reads a picture drawn by the GPU ("Assertion failed: ... hasReadColorBufferDma"): the system's
+  # own software video encoder, screenshots, and the app's MJPEG pictures.
+  FEATURES=(-feature "GLDirectMem,HasSharedSlotsHostMemoryAllocator")
 fi
 EMULATOR_PID=""
 
@@ -120,7 +125,7 @@ boot_emulator() {
   "$ADB" start-server > /dev/null 2>&1
   "$SDK/emulator/emulator" -avd "$AVD" -no-window -no-audio -no-boot-anim -no-metrics -no-snapshot-save "${boot_args[@]}" \
     -gpu swiftshader_indirect -camera-back emulated -camera-front none -memory "$MEMORY" -cores "$CORES" \
-    -accel "$ACCEL" > "$LOG" 2>&1 &
+    -accel "$ACCEL" ${FEATURES[@]+"${FEATURES[@]}"} > "$LOG" 2>&1 &
   EMULATOR_PID=$!
   for i in $(seq 1 $((BOOT_TIMEOUT / 5))); do
     if ! kill -0 "$EMULATOR_PID" 2> /dev/null; then
