@@ -61,8 +61,9 @@ function check(name, ok, detail) {
     !!sound && Math.abs(Number(sound.start_time) + Number(sound.duration) - Number(video.duration)) < 0.3, sound && `${sound.duration} s`);
   const decoded = spawnSync('ffmpeg', ['-v', 'error', '-i', file, '-f', 'null', '-'], { encoding: 'utf8' });
   check('60 fps: the recording decodes without errors', decoded.status === 0 && !decoded.stderr.trim(), decoded.stderr.trim());
-  const skipped = await page.evaluate(() => window.__awcKeyframeRequests);
-  check('60 fps: no pictures skipped', skipped === 0, `${skipped} keyframe requests`);
+  // The recording asks for one keyframe itself: a file starts with one.
+  const requests = await page.evaluate(() => window.__awcKeyframeRequests);
+  check('60 fps: no pictures skipped', requests === 1, `${requests} keyframe requests`);
   check('60 fps: no script errors', problems.length === 0, problems.join(' | '));
   await browser.close();
   if (failed) process.exit(1);
