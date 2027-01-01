@@ -45,7 +45,7 @@ class H264Encoder(
 
     @Throws(IOException::class)
     fun start() {
-        val plan = encodingPlan()
+        val plan = encodingPlan(desired.first, desired.second)
         if (plan.isEmpty()) {
             thread.quitSafely()
             throw IOException("no H.264 encoder supports ${desired.first}x${desired.second} or a smaller size")
@@ -102,28 +102,6 @@ class H264Encoder(
             }
         }
         return false
-    }
-
-    /**
-     * Encoders (hardware first) and sizes to try, largest first. Some encoders cap the
-     * frame size (or only accept landscape sizes up to a limit); then the largest smaller
-     * size with the same aspect ratio is used instead of failing.
-     */
-    private fun encodingPlan(): List<Pair<MediaCodecInfo, Pair<Int, Int>>> {
-        val all = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
-            info.isEncoder && !info.isAlias && info.supportedTypes.any { it.equals(MIME, ignoreCase = true) }
-        }
-        // Hardware first: a hardware encoder at a slightly smaller size beats software encoding
-        // (heat, battery, frame rate). Each encoder is tried at its largest supported size.
-        val encoders = all.filter { it.isHardwareAccelerated } + all.filterNot { it.isHardwareAccelerated }
-        val candidates = EncoderSizes.candidates(desired.first, desired.second)
-        val plan = ArrayList<Pair<MediaCodecInfo, Pair<Int, Int>>>()
-        for (info in encoders) {
-            val caps = try { info.getCapabilitiesForType(MIME).videoCapabilities } catch (e: Exception) { null } ?: continue
-            val size = candidates.firstOrNull { caps.isSizeSupported(it.first, it.second) } ?: continue
-            plan.add(info to size)
-        }
-        return plan
     }
 
     fun requestKeyframe() {
@@ -218,7 +196,42 @@ class H264Encoder(
         hub.publishFrame(EncodedFrame(unit.avcc, info.presentationTimeUs, key, generation))
     }
 
-    private companion object {
-        const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
+    companion object {
+        private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
+
+        /**
+         * Encoders (hardware first) and sizes to try, largest first. Some encoders cap the
+         * frame size (or only accept landscape sizes up to a limit); then the largest smaller
+         * size with the same aspect ratio is used instead of failing.
+         */
+        private fun encodingPlan(width: Int, height: Int): List<Pair<MediaCodecInfo, Pair<Int, Int>>> {
+            val all = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
+                info.isEncoder && !info.isAlias && info.supportedTypes.any { it.equals(MIME, ignoreCase = true) }
+            }
+            // Hardware first: a hardware encoder at a slightly smaller size beats software encoding
+            // (heat, battery, frame rate). Each encoder is tried at its largest supported size.
+            val encoders = all.filter { it.isHardwareAccelerated } + all.filterNot { it.isHardwareAccelerated }
+            val candidates = EncoderSizes.candidates(width, height)
+            val plan = ArrayList<Pair<MediaCodecInfo, Pair<Int, Int>>>()
+            for (info in encoders) {
+                val caps = try { info.getCapabilitiesForType(MIME).videoCapabilities } catch (e: Exception) { null } ?: continue
+                val size = candidates.firstOrNull { caps.isSizeSupported(it.first, it.second) } ?: continue
+                plan.add(info to size)
+            }
+            return plan
+        }
+
+        /**
+         * Whether the encoder that [start] tries first keeps up with [fps] pictures per second, for the
+         * picture held either way round (the phone may be turned while streaming).
+         */
+        fun keepsUp(width: Int, height: Int, fps: Int): Boolean = listOf(width to height, height to width).all { (w, h) ->
+            val (info, size) = encodingPlan(w, h).firstOrNull() ?: return@all false
+            try {
+                info.getCapabilitiesForType(MIME).videoCapabilities.areSizeAndRateSupported(size.first, size.second, fps.toDouble())
+            } catch (e: Exception) {
+                false
+            }
+        }
     }
 }

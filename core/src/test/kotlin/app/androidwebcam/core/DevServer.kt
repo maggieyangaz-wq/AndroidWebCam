@@ -20,13 +20,15 @@ import java.io.File
  * Development server used for browser end-to-end tests of the viewer. Only loopback
  * clients are accepted; https://dock.test may embed the viewer (stands in for LinkDock). Writes {"code": ..., "pair": ..., "fingerprint": ..., "pin": ...} to the info file.
  * With an AAC file (ADTS), its sound is sent next to the picture like the phone's microphone.
+ * The pictures are sent at 30 per second, or at the given rate.
  * The phone's battery is always 76 %, not charging. The phone has a flashlight, off at the start,
  * and zooms from 1× to 8× (1× at the start). Its camera starts in continuous autofocus; focusing
  * takes 0.6 s before the focus is locked.
  */
 fun main(args: Array<String>) {
-    require(args.size in 4..5) { "usage: <port> <file.h264> <jpegDir> <infoJsonOut> [file.aac]" }
+    require(args.size in 4..6) { "usage: <port> <file.h264> <jpegDir> <infoJsonOut> [file.aac] [fps]" }
     val port = args[0].toInt()
+    val fps = args.getOrNull(5)?.toInt() ?: 30
     val accessUnits = splitAccessUnits(File(args[1]).readBytes())
     val jpegs = File(args[2]).listFiles { f -> f.name.endsWith(".jpg") }!!.sortedBy { it.name }.map { it.readBytes() }
     val identity = TestSupport.softwareIdentity()
@@ -103,7 +105,7 @@ fun main(args: Array<String>) {
                     hub.publishConfig(VideoConfig(Avc.codecString(unit.sps!!), 1280, 720, Avc.decoderConfigurationRecord(unit.sps!!, unit.pps!!), 1))
                     configured = true
                 }
-                val ts = index * 1_000_000 / 30
+                val ts = index * 1_000_000 / fps
                 waitUntil(ts)
                 hub.publishFrame(EncodedFrame(unit.avcc, ts, unit.isKey, 1))
                 index++
@@ -111,7 +113,7 @@ fun main(args: Array<String>) {
         }
     }, "h264-feeder").apply { isDaemon = true }.start()
 
-    if (args.size == 5) {
+    if (args.size >= 5) {
         val sound = Adts.parse(File(args[4]).readBytes())
         hub.publishAudioConfig(AudioConfig("mp4a.40.2", sound.rate, sound.channels, sound.asc, 1))
         Thread({

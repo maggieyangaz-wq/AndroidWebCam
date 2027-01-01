@@ -46,6 +46,9 @@
     <string name="camera_fov">%1$s（约 %2$d°）</string>
     <string name="label_quality">分辨率</string>
     <string name="label_fps">帧率</string>
+    <string name="fps_max">最高</string>
+    <string name="fps_max_value">最高（%1$d fps）</string>
+    <string name="fps_max_desc">按选中的摄像头和分辨率，自动用这台手机支持的最高帧率。画面更流畅，但更费电、更占流量，手机也更热。</string>
     <string name="label_orientation">画面方向</string>
     <string name="orientation_auto">自动（跟随手机摆放方向）</string>
     <string name="orientation_0">竖屏</string>

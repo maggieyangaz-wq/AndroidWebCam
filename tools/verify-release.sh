@@ -5,8 +5,10 @@
 #      "版本号规范"), and README.md's "当前版本" line matches VERSION
 #   1. unit tests (core + app) and Android Lint
 #   2. browser end-to-end test of the viewer page, and the cloud relay (tools/run-relay-tests.sh)
-#   3. Android 11 emulator: functional end-to-end test and upgrade-install tests
+#   3. Android 11 and Android 17 emulators (the systems of the two phones in use): functional
+#      end-to-end test and upgrade-install tests on each
 # Without KVM: EMULATOR_ACCEL=off tools/verify-release.sh
+# DEVICE_APIS says which emulators (default "30 37"); test-release.yml runs Android 17 in a job of its own.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -26,7 +28,7 @@ bash tools/run-browser-tests.sh
 echo "== Cloud relay (local Workers runtime)"
 bash tools/run-relay-tests.sh
 
-echo "== Android emulator tests"
-bash tools/run-device-tests.sh
+echo "== Android emulator tests (API ${DEVICE_APIS:-30 37})"
+for api in ${DEVICE_APIS:-30 37}; do API_LEVEL=$api bash tools/run-device-tests.sh; done
 
 echo "ALL CHECKS PASSED"

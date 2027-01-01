@@ -1,8 +1,9 @@
 name: Test release candidate
 
 # Runs the complete release verification (tools/verify-release.sh: version convention, unit tests,
-# Android Lint, browser end-to-end test, cloud relay tests, Android 11 emulator tests) on a GitHub
-# Linux runner with KVM. The repository is public, so GitHub-hosted runner minutes are free and the
+# Android Lint, browser end-to-end test, cloud relay tests, Android 11 and Android 17 emulator tests)
+# on GitHub Linux runners with KVM: one job with Android 11, and Android 17 in a second one to save
+# time. The run passes only if both do. The repository is public, so GitHub-hosted runner minutes are free and the
 # tests run on every change:
 #   - on every push to main (this also covers the draft release that push builds: same commit);
 #   - on every pull request;
@@ -35,9 +36,17 @@ env:
 
 jobs:
   verify:
-    name: Full release verification (browser + Android 11 emulator)
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Full release verification (browser + Android 11 emulator)
+            api: 30
+          - name: Android 17 emulator
+            api: 37
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -61,10 +70,15 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           ls -l /dev/kvm
 
-      - name: Install test tools (ffmpeg, emulator libraries, GnuTLS certtool, Playwright + Chromium)
+      - name: Install the emulator's libraries
         run: |
           sudo apt-get -o Acquire::Retries=5 update -q
-          sudo apt-get -o Acquire::Retries=5 install -y -q ffmpeg fonts-dejavu-core libpulse0 libnss3 gnutls-bin > /dev/null
+          sudo apt-get -o Acquire::Retries=5 install -y -q libpulse0 libnss3 > /dev/null
+
+      - name: Install test tools (ffmpeg, GnuTLS certtool, Playwright + Chromium)
+        if: matrix.api == 30
+        run: |
+          sudo apt-get -o Acquire::Retries=5 install -y -q ffmpeg fonts-dejavu-core gnutls-bin > /dev/null
           tools/retry-download.sh npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/pw" playwright@1 > /dev/null
           tools/retry-download.sh "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium > /dev/null
           echo "NODE_PATH=$RUNNER_TEMP/pw/node_modules" >> "$GITHUB_ENV"
@@ -80,10 +94,18 @@ jobs:
             'systemProp.org.gradle.internal.repository.initial.backoff=2000' >> ~/.gradle/gradle.properties
           tools/retry-download.sh ./gradlew --console=plain :core:test :app:testReleaseUnitTest :app:lintRelease \
             :app:assembleDebug :app:assembleDebugAndroidTest
-          (cd relay && ../tools/retry-download.sh npm ci --no-audit --no-fund > /dev/null)
 
-      - name: Run tools/verify-release.sh
+      - name: Run tools/verify-release.sh (with the Android 11 emulator)
+        if: matrix.api == 30
+        run: |
+          (cd relay && ../tools/retry-download.sh npm ci --no-audit --no-fund > /dev/null)
+          start=$(date +%s)
+          DEVICE_APIS=30 tools/verify-release.sh
+          echo "Verification took $(( ($(date +%s) - start) / 60 )) min."
+
+      - name: Run tools/run-device-tests.sh on the Android 17 emulator
+        if: matrix.api == 37
         run: |
           start=$(date +%s)
-          tools/verify-release.sh
-          echo "Verification took $(( ($(date +%s) - start) / 60 )) min."
+          API_LEVEL=37 tools/run-device-tests.sh
+          echo "Android 17 tests took $(( ($(date +%s) - start) / 60 )) min."

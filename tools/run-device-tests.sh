@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Android emulator tests for a release candidate (default: Android 11 / API 30, like the target phone):
+# Android emulator tests for a release candidate. API_LEVEL says which Android: 30 (Android 11, the
+# default) or 37 (Android 17), the systems of the two phones in use; a release is tested on both.
 #   1. functional end-to-end test (StreamingDeviceTest): service, camera, GL, H.264, MJPEG and the
 #      TLS 1.3 server with its Keystore key, used over the device's LAN address like a browser;
 #      cloud access (CloudDeviceTest): Keystore signature for the relay, protected agent keys;
+#      frame rate setting "Maximum" (MaxFrameRateDeviceTest): chosen in the app, 60 fps encoding;
 #   2. upgrade install keeps data (UpgradeDeviceTest, debug build N -> N+1 with `adb install -r`):
 #      in-place update, settings kept, same TLS certificate, streaming still works;
 #   3. a release build installs over the previous release (built from the latest v* tag) and
@@ -18,7 +20,12 @@ cd "$(dirname "$0")/.."
 ROOT="$PWD"
 
 API="${API_LEVEL:-30}"
-IMAGE="system-images;android-${API};default;x86_64"
+# Since Android 16 the system images are named after the minor version, too (37.2: Android 17 QPR2).
+case "$API" in
+  37) IMAGE="system-images;android-37.2;default;x86_64" ;;
+  *) IMAGE="system-images;android-${API};default;x86_64" ;;
+esac
+AVD="awc$API"
 SDK="${ANDROID_HOME:?ANDROID_HOME is not set}"
 BIN="$SDK/cmdline-tools/latest/bin"
 ADB="$SDK/platform-tools/adb"
@@ -44,7 +51,11 @@ else
   CORES=2
   MEMORY=3072
 fi
-STARTED_EMULATOR=false
+if [ "$API" -ge 35 ]; then # recent systems need more
+  CORES=4
+  MEMORY=4096
+fi
+EMULATOR_PID=""
 
 log() { echo "== $*"; }
 
@@ -54,8 +65,10 @@ cleanup() {
     echo "----- emulator log (tail) -----"
     tail -n 40 "$LOG" || true
   fi
-  if [ "$STARTED_EMULATOR" = true ] && [ "${KEEP_EMULATOR:-0}" != 1 ]; then
+  if [ -n "$EMULATOR_PID" ] && [ "${KEEP_EMULATOR:-0}" != 1 ]; then
     "$ADB" emu kill > /dev/null 2>&1 || true
+    # Gone before another Android version is started (tools/verify-release.sh).
+    timeout 60 tail --pid="$EMULATOR_PID" -f /dev/null || true
   fi
   git worktree remove --force "$WORK/prev" > /dev/null 2>&1 || true
   rm -rf "$WORK"
@@ -94,24 +107,23 @@ prepare_device() {
 boot_emulator() {
   yes 2> /dev/null | "$BIN/sdkmanager" --licenses > /dev/null 2>&1 || true
   tools/retry-download.sh "$BIN/sdkmanager" --install "emulator" "platform-tools" "$IMAGE" > /dev/null
-  if ! "$SDK/emulator/emulator" -list-avds | grep -qx awc; then
-    echo no | "$BIN/avdmanager" create avd --force --name awc --package "$IMAGE" --device pixel_5 > /dev/null
+  if ! "$SDK/emulator/emulator" -list-avds | grep -qx "$AVD"; then
+    echo no | "$BIN/avdmanager" create avd --force --name "$AVD" --package "$IMAGE" --device pixel_5 > /dev/null
   fi
   local fresh=true
   local boot_args=(-no-snapshot-load -wipe-data)
-  if [ -d "$ANDROID_AVD_HOME/awc.avd/snapshots/$SNAPSHOT" ]; then
+  if [ -d "$ANDROID_AVD_HOME/$AVD.avd/snapshots/$SNAPSHOT" ]; then
     fresh=false
     boot_args=(-snapshot "$SNAPSHOT")
   fi
   log "Starting emulator (accel=$ACCEL, $([ "$fresh" = true ] && echo "cold boot" || echo "snapshot $SNAPSHOT"))"
   "$ADB" start-server > /dev/null 2>&1
-  "$SDK/emulator/emulator" -avd awc -no-window -no-audio -no-boot-anim -no-metrics -no-snapshot-save "${boot_args[@]}" \
+  "$SDK/emulator/emulator" -avd "$AVD" -no-window -no-audio -no-boot-anim -no-metrics -no-snapshot-save "${boot_args[@]}" \
     -gpu swiftshader_indirect -camera-back emulated -camera-front none -memory "$MEMORY" -cores "$CORES" \
     -accel "$ACCEL" > "$LOG" 2>&1 &
-  local pid=$!
-  STARTED_EMULATOR=true
+  EMULATOR_PID=$!
   for i in $(seq 1 $((BOOT_TIMEOUT / 5))); do
-    if ! kill -0 "$pid" 2> /dev/null; then
+    if ! kill -0 "$EMULATOR_PID" 2> /dev/null; then
       echo "The emulator process exited."
       exit 1
     fi
@@ -141,7 +153,9 @@ instrument() {
   shift
   local out
   out=$("$ADB" shell am instrument -w -e class "$target" -e timeoutScale "$TIMEOUT_SCALE" "$@" "$RUNNER" 2>&1 | tr -d '\r') || true
-  echo "$out" | grep -vE '^\s*$' | tail -n 25
+  echo "$out" | grep -vE '^\s*$' | tail -n 60
+  # What the tests report about this device (frame rates, sizes, which features its camera has).
+  "$ADB" logcat -d -s "System.out:I" 2> /dev/null | tr -d '\r' | grep -oE 'AWC-TEST .*' | sed 's/^/    /' || true
   grep -q '^OK (' <<< "$out"
 }
 
@@ -165,6 +179,11 @@ fail() {
 
 # ------------------------------------------------------------------------------ device
 if [ "$("$ADB" get-state 2> /dev/null || true)" = device ] && device_ready; then
+  running=$("$ADB" shell getprop ro.build.version.sdk | tr -d '\r')
+  if [ "$running" != "$API" ]; then
+    echo "The running emulator/device has API $running, not $API: stop it first, or set API_LEVEL=$running."
+    exit 1
+  fi
   log "Using the running emulator/device"
   prepare_device
 else
@@ -186,7 +205,7 @@ install_apk "$WORK/debug-test.apk" || fail "install test APK"
 # ------------------------------------------------------------------------------ 1
 log "1/3 Functional end-to-end test"
 "$ADB" logcat -c || true
-instrument app.androidwebcam.StreamingDeviceTest,app.androidwebcam.CloudDeviceTest || fail "functional end-to-end test"
+instrument app.androidwebcam.StreamingDeviceTest,app.androidwebcam.CloudDeviceTest,app.androidwebcam.MaxFrameRateDeviceTest || fail "functional end-to-end test"
 
 # ------------------------------------------------------------------------------ 2
 log "2/3 Upgrade install keeps settings and TLS identity (debug 100 -> 101)"

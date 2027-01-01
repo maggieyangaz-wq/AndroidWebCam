@@ -45,6 +45,7 @@ class GlRenderer(private val logger: Logger, private val clock: MediaClock) {
     private var previewTarget: Target? = null
     private var mjpegIntervalNs = 0L
     private var lastMjpegNs = 0L
+    private var lastPreviewNs = 0L
     private var released = false
 
     /** Clockwise rotation applied to the streamed picture (0/90/180/270). */
@@ -150,6 +151,10 @@ class GlRenderer(private val logger: Logger, private val clock: MediaClock) {
                 }
             }
             previewTarget?.let { t ->
+                // Above 30 fps every other picture is enough on the phone itself: drawing them all could wait
+                // for the screen's next refresh each time and so hold up the encoder (and costs battery).
+                if (timestamp - lastPreviewNs in 0 until PREVIEW_MIN_INTERVAL_NS) return@let
+                lastPreviewNs = timestamp
                 // The preview is a "window" through the phone (activity is portrait-locked): no extra rotation.
                 draw(core, t, 0, letterbox = true)
                 if (!core.swapBuffers(t.egl)) {
@@ -208,5 +213,6 @@ class GlRenderer(private val logger: Logger, private val clock: MediaClock) {
     companion object {
         const val TIMEOUT_MS = 5_000L
         const val SETUP_TIMEOUT_MS = 30_000L
+        private const val PREVIEW_MIN_INTERVAL_NS = 25_000_000L
     }
 }

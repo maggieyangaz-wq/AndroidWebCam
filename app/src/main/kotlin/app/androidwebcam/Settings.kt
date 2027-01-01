@@ -16,6 +16,7 @@ enum class Quality(val label: String, val shortSide: Int, val bitrateAt30Fps: In
 data class StreamSettings(
     val cameraId: String? = null,
     val quality: Quality = Quality.P720,
+    /** Pictures per second, or [FPS_MAX]: the highest rate this phone can do (see MaxFrameRate). */
     val fps: Int = 30,
     val orientation: Int = ORIENTATION_AUTO,
     val port: Int = DEFAULT_PORT,
@@ -39,12 +40,20 @@ data class StreamSettings(
     /** Connect to the relay only over unmetered networks (Wi-Fi, Ethernet). */
     val cloudWifiOnly: Boolean = true,
 ) {
-    fun bitrate(): Int = (quality.bitrateAt30Fps * maxOf(0.6, fps / 30.0)).toInt()
+    /**
+     * Bit rate for streaming at [frameRate] (the actual rate, not [FPS_MAX]). Above 30 fps the pictures
+     * differ less from one to the next, so 60 fps takes 1.5 times the bits of 30 fps, not twice.
+     */
+    fun bitrate(frameRate: Int): Int {
+        val factor = if (frameRate > 30) 1 + (frameRate - 30) / 60.0 else maxOf(0.6, frameRate / 30.0)
+        return (quality.bitrateAt30Fps * factor).toInt()
+    }
 
     companion object {
         const val ORIENTATION_AUTO = -1
         const val DEFAULT_PORT = 8443
-        val FPS_CHOICES = listOf(15, 24, 30)
+        const val FPS_MAX = -1
+        val FPS_CHOICES = listOf(15, 24, 30, FPS_MAX)
         val ORIENTATION_CHOICES = listOf(ORIENTATION_AUTO, 0, 270, 90, 180)
         fun isValidPort(port: Int) = port in 1024..65535
 

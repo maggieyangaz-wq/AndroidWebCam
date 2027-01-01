@@ -26,8 +26,9 @@ Every change that affects the app ends in a published release, in exactly this o
 3. The draft's commit is tested on GitHub's Linux runners (with KVM): the workflow "Test release
    candidate" (`.github/workflows/test-release.yml`) starts by itself on the same push
    and runs `tools/verify-release.sh` on exactly that commit: unit tests + lint, the browser
-   end-to-end test, the cloud relay tests (local Workers runtime) and, on an Android 11 (API 30)
-   emulator, the functional end-to-end test and the upgrade-install tests (in-place update keeps
+   end-to-end test, the cloud relay tests (local Workers runtime) and, on an Android 11 (API 30) and
+   an Android 17 (API 37) emulator (both phones in use must work; the user's word, Jan 2027), the
+   functional end-to-end test and the upgrade-install tests (in-place update keeps
    settings and TLS certificate; release build installs over the previous release; downgrade
    refused). The user's choice (Dec 2026): this run is the test gate, because Claude's cloud
    environments cannot download the Android SDK. It runs on every push to main and every pull request
@@ -77,4 +78,5 @@ release.yml), but they are tested.
   its address (`SlowOriginCheck`; never a fast hash such as SHA-256, which can be guessed; the address
   itself stays out of this public repo). The phone's LAN CA (iPhone/iPad trust it once for
   LinkDock) keeps its critical name constraints: private IPv4 ranges only, no DNS names.
-- Target device: OnePlus Nord N10 5G, Android 11 (API 30); minSdk 30 (older Android versions were dropped in 1.5.1).
+- Target devices: OnePlus Nord N10 5G, Android 11 (API 30), and Google Pixel, Android 17 (API 37): every
+  feature is for both and is tested on both; minSdk 30 (older Android versions were dropped in 1.5.1).
