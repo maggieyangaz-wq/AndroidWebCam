@@ -152,16 +152,22 @@ class MaxFrameRateDeviceTest {
         }
     }
 
-    /** Scrolls the app's page down until [text] shows up; null if it never does. */
+    /** Scrolls the app's page down, then up again, until [text] shows up; null if it never does. */
     private fun scrollTo(text: String): AccessibilityNodeInfo? {
         val deadline = SystemClock.uptimeMillis() + t(60_000)
+        var direction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
         while (SystemClock.uptimeMillis() < deadline) {
-            val root = instrumentation.uiAutomation.rootInActiveWindow
-            if (root != null) {
-                find(root) { it.text?.toString() == text }?.let { return it }
-                find(root) { it.isScrollable }?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+            // After a tap or a scroll the screen takes a moment to change.
+            val lookUntil = SystemClock.uptimeMillis() + t(2_000)
+            while (SystemClock.uptimeMillis() < lookUntil) {
+                val root = instrumentation.uiAutomation.rootInActiveWindow
+                if (root != null) find(root) { it.text?.toString() == text }?.let { return it }
+                Thread.sleep(t(200))
             }
-            Thread.sleep(t(500))
+            val page = instrumentation.uiAutomation.rootInActiveWindow?.let { root -> find(root) { it.isScrollable } } ?: continue
+            if (!page.performAction(direction)) {
+                direction = if (direction == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD else AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            }
         }
         return null
     }
