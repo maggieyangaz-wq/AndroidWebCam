@@ -141,7 +141,8 @@ boot_emulator() {
     fresh=true
   fi
   prepare_device
-  if [ "$fresh" = true ]; then
+  # Useless on a runner that is thrown away, and saving disturbs the graphics of a running Android 17.
+  if [ "$fresh" = true ] && [ -z "${CI:-}" ]; then
     log "Saving snapshot $SNAPSHOT for faster runs"
     "$ADB" emu avd snapshot save "$SNAPSHOT" > /dev/null 2>&1 || echo "warning: snapshot not saved"
   fi
@@ -173,6 +174,11 @@ package_field() {
 
 fail() {
   echo "FAILED: $*"
+  echo "----- crashes -----"
+  "$ADB" logcat -d -b crash -v threadtime 2> /dev/null | tail -n 150 || true
+  echo "----- errors of the system and the codecs -----"
+  "$ADB" logcat -d -v threadtime "*:W" 2> /dev/null | grep -iE "codec|c2|media|lmkd|lowmemory|kill|died|fatal|gralloc|gles|$RELEASE_PKG" | tail -n 120 || true
+  echo "----- the app -----"
   "$ADB" logcat -d -v brief -s "AndroidWebCam:*" "AndroidRuntime:E" "System.out:I" 2> /dev/null | tail -n 60 || true
   exit 1
 }
