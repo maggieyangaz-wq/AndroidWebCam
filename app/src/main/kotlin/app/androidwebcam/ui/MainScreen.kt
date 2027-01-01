@@ -2,6 +2,7 @@ package app.androidwebcam.ui
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.hardware.camera2.CameraManager
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.Toast
@@ -10,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -43,6 +45,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -68,12 +71,15 @@ import app.androidwebcam.StreamSettings
 import app.androidwebcam.camera.BackCamera
 import app.androidwebcam.camera.CameraKind
 import app.androidwebcam.core.server.Focus
+import app.androidwebcam.encoder.MaxFrameRate
 import app.androidwebcam.net.LanNetworkMonitor
 import app.androidwebcam.service.AudioState
 import app.androidwebcam.service.ErrorKind
 import app.androidwebcam.service.Phase
 import app.androidwebcam.service.StreamController
 import app.androidwebcam.service.StreamState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -530,10 +536,19 @@ private fun SettingsCard(settings: StreamSettings, cameras: List<BackCamera>, en
         }
 
         Text(stringResource(R.string.label_fps), style = MaterialTheme.typography.labelLarge)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        val maxFps = maxFrameRate(cameras.firstOrNull { it.id == settings.cameraId } ?: cameras.firstOrNull(), settings.quality)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             for (fps in StreamSettings.FPS_CHOICES) {
-                FilterChip(selected = settings.fps == fps, enabled = enabled, onClick = { onChange(settings.copy(fps = fps)) }, label = { Text("$fps fps") })
+                val label = when {
+                    fps != StreamSettings.FPS_MAX -> "$fps fps"
+                    maxFps == null -> stringResource(R.string.fps_max)
+                    else -> stringResource(R.string.fps_max_value, maxFps)
+                }
+                FilterChip(selected = settings.fps == fps, enabled = enabled, onClick = { onChange(settings.copy(fps = fps)) }, label = { Text(label) })
             }
+        }
+        if (settings.fps == StreamSettings.FPS_MAX) {
+            Text(stringResource(R.string.fps_max_desc), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
         }
 
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -572,6 +587,22 @@ private fun SettingsCard(settings: StreamSettings, cameras: List<BackCamera>, en
             modifier = Modifier.width(200.dp),
         )
     }
+}
+
+/** This phone's highest frame rate with [camera] at [quality]; null until known (looked up off the main thread). */
+@Composable
+private fun maxFrameRate(camera: BackCamera?, quality: Quality): Int? {
+    val context = LocalContext.current.applicationContext
+    val rate by produceState<Int?>(null, camera?.id, quality) {
+        value = null
+        val id = camera?.id ?: return@produceState
+        value = withContext(Dispatchers.Default) {
+            runCatching {
+                MaxFrameRate.of(context.getSystemService(CameraManager::class.java).getCameraCharacteristics(id), quality)
+            }.getOrNull()
+        }
+    }
+    return rate
 }
 
 @Composable

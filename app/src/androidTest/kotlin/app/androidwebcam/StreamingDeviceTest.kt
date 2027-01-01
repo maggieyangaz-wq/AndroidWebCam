@@ -43,7 +43,7 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509TrustManager
 
 /**
- * End-to-end test on a real Android system (CI runs it on an Android 11 / API 30 emulator):
+ * End-to-end test on a real Android system (CI runs it on Android 11 and Android 17 emulators):
  * service + Camera2 + GL + MediaCodec + Keystore-backed TLS 1.3 server, accessed over the
  * device's own LAN address exactly like a browser would.
  */
@@ -477,6 +477,55 @@ class StreamingDeviceTest {
             log("stopped cleanly with viewers connected")
         } finally {
             clients.forEach { runCatching { it.close() } }
+            instrumentation.runOnMainSync { main.finish() }
+        }
+    }
+
+    /** The frame rate setting "Maximum" with the device's own camera, watched live at 1080p. */
+    @Test
+    fun streamsAtTheHighestFrameRate() {
+        SettingsStore(context).save(StreamSettings(quality = Quality.P1080, fps = StreamSettings.FPS_MAX, orientation = 0, port = 8443))
+        val camera = app.androidwebcam.camera.BackCameras.list(context).first()
+        val chars = context.getSystemService(android.hardware.camera2.CameraManager::class.java).getCameraCharacteristics(camera.id)
+        val expected = app.androidwebcam.encoder.MaxFrameRate.of(chars, Quality.P1080)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val main = launchMainActivity(t(60_000))
+        try {
+            instrumentation.runOnMainSync { StreamingService.start(main) }
+            val state = waitFor(t(90_000)) {
+                StreamController.state.value.takeIf { it.phase == Phase.RUNNING && it.endpoints.isNotEmpty() && it.streamWidth > 0 }
+            }
+            assertEquals("the app shows the actual rate", expected, state.streamFps)
+            val host = state.endpoints.first().address.hostAddress!!
+            val authority = "$host:${state.port}"
+            val tls = pinnedContext(state.fingerprint!!)
+            val cookie = connect(tls, host, state.port).use { c ->
+                c.request("POST", "/api/login", authority, json(authority), "{\"code\":\"${state.accessCode}\"}").header("set-cookie")!!.substringBefore(';')
+            }
+            connect(tls, host, state.port).use { c ->
+                c.send(
+                    "GET /ws HTTP/1.1\r\nHost: $authority\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+                        "Origin: https://$authority\r\nCookie: $cookie\r\n\r\n",
+                )
+                assertEquals(101, c.readHead().status)
+                val times = ArrayList<Long>()
+                val deadline = SystemClock.uptimeMillis() + t(60_000)
+                var lastPing = SystemClock.uptimeMillis()
+                while (times.size < 60 && SystemClock.uptimeMillis() < deadline) {
+                    if (SystemClock.uptimeMillis() - lastPing > 5_000) {
+                        c.sendWsText("{\"type\":\"ping\"}")
+                        lastPing = SystemClock.uptimeMillis()
+                    }
+                    val (opcode, payload) = c.readWsFrame()
+                    if (opcode == 2 && payload[0].toInt() == 1) times.add(timestampOf(payload))
+                }
+                assertEquals("live pictures received", 60, times.size)
+                val rate = (times.size - 1) * 1e6 / (times.last() - times.first())
+                log("highest frame rate: ${state.streamWidth}x${state.streamHeight}, asked for $expected fps, got ${"%.1f".format(rate)} fps")
+                assertTrue("not faster than asked for: $rate", rate < expected * 1.2)
+            }
+        } finally {
             instrumentation.runOnMainSync { main.finish() }
         }
     }

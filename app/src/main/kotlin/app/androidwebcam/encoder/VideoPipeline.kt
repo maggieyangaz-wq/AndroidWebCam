@@ -46,6 +46,10 @@ class VideoPipeline(
     private lateinit var capture: Size
     private lateinit var natural: Orientation.Size
 
+    /** Pictures per second asked of the camera and the encoder ("maximum" already resolved); set by [start]. */
+    var frameRate = 0
+        private set
+
     /** Natural (portrait for phones) content size, used for the preview aspect ratio. */
     val naturalSize: Orientation.Size get() = natural
 
@@ -54,18 +58,20 @@ class VideoPipeline(
         val chars = manager.getCameraCharacteristics(camera.id)
         clock.bootTime = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
             CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
-        capture = BackCameras.chooseCaptureSize(chars, settings.quality, settings.fps)
+        frameRate = MaxFrameRate.resolve(settings.fps, chars, settings.quality)
+        capture = BackCameras.chooseCaptureSize(chars, settings.quality, frameRate)
         natural = Orientation.naturalContentSize(capture.width, capture.height, camera.sensorOrientation)
         rotation = Orientation.normalize(initialRotation)
         val cameraSurface = gl.start(capture.width, capture.height, natural)
         gl.streamRotation = rotation
         gl.runSync(GlRenderer.SETUP_TIMEOUT_MS) { createEncoder() }
-        cameraSource = CameraSource(context, camera, BackCameras.chooseFpsRange(chars, settings.fps), logger, object : CameraSource.Listener {
+        val fpsRange = BackCameras.chooseFpsRange(chars, frameRate)
+        cameraSource = CameraSource(context, camera, fpsRange, logger, object : CameraSource.Listener {
             override fun onCameraRunning() = listener.onCameraRunning()
             override fun onCameraProblem(reason: String, recoverable: Boolean) = listener.onCameraProblem(reason, recoverable)
             override fun onFocusChanged(focus: Focus) = listener.onFocusChanged(focus)
         }).also { it.open(cameraSurface) }
-        logger.i("capture ${capture.width}x${capture.height}, sensor ${camera.sensorOrientation}°, natural $natural")
+        logger.i("capture ${capture.width}x${capture.height}, sensor ${camera.sensorOrientation}°, natural $natural, $frameRate fps (range $fpsRange)")
     }
 
     /** Encoded size: quality-scaled natural content, rotated for the viewer. */
@@ -81,7 +87,7 @@ class VideoPipeline(
         encoder?.release()
         encoder = null
         val size = outputSize()
-        val enc = H264Encoder(size.width, size.height, settings.fps, settings.bitrate(), ++generation, hub, logger) { failed ->
+        val enc = H264Encoder(size.width, size.height, frameRate, settings.bitrate(frameRate), ++generation, hub, logger) { failed ->
             gl.handler.postDelayed({ if (encoder === failed) createEncoder() }, 500)
         }
         try {
@@ -115,7 +121,7 @@ class VideoPipeline(
             return
         }
         mjpeg = m
-        gl.setMjpegSurface(m.surface, w, h, minOf(settings.fps, 15))
+        gl.setMjpegSurface(m.surface, w, h, minOf(frameRate, 15))
     }
 
     fun setRotation(degrees: Int) {

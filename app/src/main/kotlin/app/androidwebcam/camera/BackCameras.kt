@@ -5,6 +5,7 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.params.StreamConfigurationMap
 import android.util.Range
 import android.util.Size
 import app.androidwebcam.Quality
@@ -34,6 +35,8 @@ data class BackCamera(
 )
 
 object BackCameras {
+    private const val FRAME_DURATION_ROUNDING_NS = 50_000L
+
     fun list(context: Context): List<BackCamera> {
         val manager = context.getSystemService(CameraManager::class.java) ?: return emptyList()
         val ids = try { manager.cameraIdList.toList() } catch (e: Exception) { return emptyList() }
@@ -98,17 +101,31 @@ object BackCameras {
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return Size(1280, 720)
         val sizes = map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
         if (sizes.isEmpty()) return Size(1280, 720)
-        val frameBudgetNs = 1_000_000_000L / fps
-        fun fastEnough(s: Size): Boolean {
-            val d = map.getOutputMinFrameDuration(SurfaceTexture::class.java, s)
-            return d == 0L || d <= frameBudgetNs
-        }
+        fun fastEnough(s: Size) = fastEnough(map, s, fps)
         val wanted = quality.shortSide
         val wide = sizes.filter { abs(it.width.toDouble() / it.height - 16.0 / 9.0) < 0.02 && fastEnough(it) }
         return wide.filter { minOf(it.width, it.height) >= wanted }.minByOrNull { it.width * it.height }
             ?: wide.maxByOrNull { it.width * it.height }
             ?: sizes.filter(::fastEnough).minByOrNull { abs(minOf(it.width, it.height) - wanted) }
             ?: sizes.first()
+    }
+
+    /** Whether the camera delivers [size] at [fps] (allowing for rounding: 1/60 s may be given as 16666667 ns). */
+    private fun fastEnough(map: StreamConfigurationMap, size: Size, fps: Int): Boolean {
+        val d = map.getOutputMinFrameDuration(SurfaceTexture::class.java, size)
+        return d == 0L || d <= 1_000_000_000L / fps + FRAME_DURATION_ROUNDING_NS
+    }
+
+    /** The highest picture rates the camera offers in its normal video mode (not its slow-motion modes). */
+    fun frameRates(chars: CameraCharacteristics): Set<Int> =
+        chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.mapTo(HashSet()) { it.upper }.orEmpty()
+
+    /** Whether the camera can run at [fps] without a smaller streamed picture than at [baseFps]. */
+    fun keepsSizeAt(chars: CameraCharacteristics, quality: Quality, baseFps: Int, fps: Int): Boolean {
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return false
+        val capture = chooseCaptureSize(chars, quality, fps)
+        return fastEnough(map, capture, fps) &&
+            encodedLandscapeSize(capture, quality) == encodedLandscapeSize(chooseCaptureSize(chars, quality, baseFps), quality)
     }
 
     /** Encoder size in the capture's (landscape) aspect ratio for the requested quality. */
@@ -122,11 +139,14 @@ object BackCameras {
 
     /**
      * Prefers a range that reaches [fps] but may drop to half of it in low light
-     * (brighter picture in dim rooms), then an exact range.
+     * (brighter picture in dim rooms), then an exact range. Above 30 fps (only chosen for the
+     * highest frame rate) the steadiest range comes first: [60, 60] before [30, 60], which would
+     * fall back to 30 in ordinary room light.
      */
     fun chooseFpsRange(chars: CameraCharacteristics, fps: Int): Range<Int>? {
         val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.toList().orEmpty()
         if (ranges.isEmpty()) return null
+        if (fps > 30) ranges.filter { it.upper == fps }.maxByOrNull { it.lower }?.let { return it }
         ranges.filter { it.upper == fps && it.lower >= fps / 2 }.minByOrNull { it.lower }?.let { return it }
         ranges.filter { it.upper == fps }.maxByOrNull { it.lower }?.let { return it }
         ranges.filter { it.upper >= fps }.minByOrNull { it.upper * 1000 - it.lower }?.let { return it }

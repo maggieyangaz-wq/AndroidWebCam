@@ -24,15 +24,25 @@ ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=10
 # Sound like the phone's microphone: AAC-LC mono 48 kHz (a tone).
 ffmpeg -hide_banner -loglevel error -y -f lavfi -i sine=frequency=440:sample_rate=48000 -t 4 -ac 1 -c:a aac -b:a 64k -f adts "$WORK/test.aac"
 
-./gradlew -q --console=plain :core:devServer --args="$PORT $WORK/test.h264 $WORK/jpeg $WORK/info.json $WORK/test.aac" > "$WORK/server.log" 2>&1 &
-for _ in $(seq 1 180); do
-  [ -s "$WORK/info.json" ] && break
-  sleep 1
-done
-if [ ! -s "$WORK/info.json" ]; then
+# Starts the dev server with the arguments "$1 (port) $2 (video) $3 (info file) $4 (pictures per second)".
+start_server() {
+  ./gradlew -q --console=plain :core:devServer --args="$1 $2 $WORK/jpeg $3 $WORK/test.aac $4" > "$WORK/server.log" 2>&1 &
+  for _ in $(seq 1 180); do
+    [ -s "$3" ] && return
+    sleep 1
+  done
   cat "$WORK/server.log"
   exit 1
-fi
+}
+
+start_server "$PORT" "$WORK/test.h264" "$WORK/info.json" 30
 node tools/embedded-e2e.cjs "$PORT" "$WORK/info.json" "${SCREENSHOT_DIR:-$WORK}"
 node tools/viewer-e2e.cjs "$PORT" "$WORK/info.json" "${SCREENSHOT_DIR:-$WORK}"
 node tools/ai-bridge-e2e.mjs "$PORT" "$WORK/info.json" "${SCREENSHOT_DIR:-$WORK}"
+
+# A phone streaming at its highest frame rate: 60 pictures per second.
+pkill -f DevServerKt > /dev/null 2>&1 || true
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=1280x720:rate=60 -t 4 \
+  -c:v libx264 -profile:v high -pix_fmt yuv420p -bf 0 -g 60 -x264-params aud=1:repeat-headers=1 -f h264 "$WORK/test60.h264"
+start_server "$((PORT + 1))" "$WORK/test60.h264" "$WORK/info60.json" 60
+node tools/highfps-e2e.cjs "$((PORT + 1))" "$WORK/info60.json"

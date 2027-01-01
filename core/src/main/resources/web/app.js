@@ -813,7 +813,8 @@
   const PLAYOUT_RELAX_MS = 10000; // no late picture for this long: hold one step less
   const PLAYOUT_FLOOR_MS = 5000; // the quickest arrival is re-measured this often (clock drift)
   const PLAYOUT_RESET_MS = 1000; // a picture this late, or a jump in the phone's clock: start over
-  const PLAYOUT_MAX_PENDING = 60; // never hold more than about two seconds of pictures
+  const PLAYOUT_MAX_PENDING = 60; // never hold more than about two seconds of pictures (one at 60 fps)
+  const DECODE_BACKLOG_MS = 270; // pictures waiting in the decoder: at most this much time, or 8 of them
   let pending = []; // pictures waiting for their time: { due, key, timestamp, data }
   let pumpTimer = null;
   let playoutBase = null; // quickest recent arrival: min of (arrival ms - timestamp ms)
@@ -821,6 +822,7 @@
   let floorStart = 0;
   let playoutDelay = PLAYOUT_DELAY_MIN_MS;
   let lastLate = 0;
+  let lastDecodedTimestamp = 0; // phone timestamp (µs) of the picture last given to the decoder
 
   function resetPlayout() {
     pending = [];
@@ -871,7 +873,11 @@
 
   function decodePicture(picture) {
     if (!decoder || decoder.state !== 'configured') return;
-    if (!picture.key && decoder.decodeQueueSize > 8) {
+    // At 60 fps the same hold-up leaves twice as many pictures waiting as at 30 fps.
+    const gapMs = (picture.timestamp - lastDecodedTimestamp) / 1000;
+    lastDecodedTimestamp = picture.timestamp;
+    const limit = gapMs > 5 ? Math.max(8, Math.floor(DECODE_BACKLOG_MS / gapMs)) : 8;
+    if (!picture.key && decoder.decodeQueueSize > limit) {
       // Decoder is falling behind: skip to the next keyframe to keep latency low.
       pending = [];
       waitingKey = true;

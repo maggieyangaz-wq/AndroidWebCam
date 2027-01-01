@@ -194,7 +194,7 @@ class StreamSession(
                     caName = identity.caName,
                     hardwareKey = identity.hardwareBacked,
                     maxViewers = 4,
-                    streamFps = settings.fps,
+                    streamFps = p.frameRate,
                     previewAspect = natural.width.toFloat() / natural.height,
                     torchAvailable = camera.hasFlash,
                     torchOn = false,
